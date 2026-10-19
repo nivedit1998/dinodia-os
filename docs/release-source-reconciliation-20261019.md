@@ -27,6 +27,7 @@ This branch records the released runtime source and the loop-prevention patch fo
 
 - `53992bb` — reconciled the packaged `ba7a7cad` runtime source and its companion OS recovery/security tests into the repository history.
 - `110debe` — applied the sync-loop patch as a separate commit.
+- `626de98` — restored the two packaged systemd backup-unit files byte-for-byte after an initial whitespace normalization.
 - On the pre-fix source snapshot: 510 tests, 506 passed, 0 failed, 4 skipped.
 - On the patched branch: 515 tests, 511 passed, 0 failed, 4 skipped.
 - Patched branch checks passed: JavaScript syntax (`npm run check`), Native V2 boundary, generated Matter catalogue, and reproducible Hive dependency lock.
