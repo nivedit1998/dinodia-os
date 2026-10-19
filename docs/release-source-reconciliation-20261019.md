@@ -22,3 +22,12 @@ Purpose: preserve the exact Hub runtime source used as the base for the installe
 ## Scope and limits
 
 This branch records the released runtime source and the loop-prevention patch for review and future builds. It does not change the active Hub, Vercel, the iOS app, or the Production deployment. Nothing is pushed. The expected reduction in Vercel requests still requires an independent Observability measurement over a representative post-install hour.
+
+## Commits and verification
+
+- `53992bb` — reconciled the packaged `ba7a7cad` runtime source and its companion OS recovery/security tests into the repository history.
+- `110debe` — applied the sync-loop patch as a separate commit.
+- On the pre-fix source snapshot: 510 tests, 506 passed, 0 failed, 4 skipped.
+- On the patched branch: 515 tests, 511 passed, 0 failed, 4 skipped.
+- Patched branch checks passed: JavaScript syntax (`npm run check`), Native V2 boundary, generated Matter catalogue, and reproducible Hive dependency lock.
+- The working tree for this branch is clean. The original `stage12-native-alexa-20261009` checkout and its existing local changes remain uncommitted and untouched.
