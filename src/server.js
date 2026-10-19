@@ -1328,7 +1328,12 @@ function nativeDeviceView(principal, device) {
         if (!control.observable || !Number.isInteger(control.maxStateValiditySeconds) || control.maxStateValiditySeconds <= 0) continue;
         const entity = nativeRawEntityForControl(source, control.controlId);
         const rawState = entity?.state && typeof entity.state === "object" && !Array.isArray(entity.state) && Object.hasOwn(entity.state, "state") ? entity.state.state : entity?.state;
-        const observedMs = Date.parse(String(entity?.lastChanged || entity?.last_changed || ""));
+        const changedMs = Date.parse(String(entity?.lastChanged || entity?.last_changed || ""));
+        const reportedMs = Date.parse(String(entity?.lastReportedAt || ""));
+        // A value re-reported unchanged by the adapter is still a current
+        // observation (a thermostat setpoint can sit unchanged for hours).
+        // Without a change timestamp there is still no observation at all.
+        const observedMs = Number.isFinite(changedMs) && Number.isFinite(reportedMs) ? Math.max(changedMs, reportedMs) : changedMs;
         const receivedMs = Date.parse(String(entity?.updatedAt || ""));
         const hasObservedAt = Number.isFinite(observedMs);
         const hasReceivedAt = Number.isFinite(receivedMs);
