@@ -22,3 +22,4 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 LockPersonality=true
 ReadWritePaths=@DATA_DIR@
+
