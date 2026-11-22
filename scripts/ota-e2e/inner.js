@@ -41,9 +41,9 @@ function socketCall(request, { timeoutMs = 4000 } = {}) {
 }
 const status = async () => (await socketCall({ operation: "status" })).status;
 const apply = async (envelope, authorization = "current") => {
-  const result = await socketCall({ operation: "apply", envelope, authorization });
+  const result = await socketCall({ operation: "apply", envelope, authorization: authorization === "current" ? Date.now() + 19_000 : authorization });
   if (authorization === "current" && result?.deferred && result.reason === "awaiting_current_authorization") {
-    return socketCall({ operation: "apply", envelope, authorization });
+    return socketCall({ operation: "apply", envelope, authorization: authorization === "current" ? Date.now() + 19_000 : authorization });
   }
   return result;
 };

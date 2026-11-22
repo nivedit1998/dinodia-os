@@ -13,7 +13,7 @@ function relay({ apply, clock = { now: 1_000_000 } } = {}) {
   return { service, calls, clock };
 }
 const envelope = (attemptId = "attempt-1") => ({ payload: { attemptId }, signature: "s" });
-const offer = (extra = {}) => ({ offerId: "offer-1", mode: "activate", envelope: envelope(), ...extra });
+const offer = (extra = {}) => ({ offerId: "offer-1", mode: "activate", activationDeadlineMs: 1_020_000, envelope: envelope(), ...extra });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 test("a missing, null or malformed offer is ignored and can never break the heartbeat path", async () => {
@@ -33,7 +33,7 @@ test("activate offers carry live authorization, stage offers do not, and repeats
   const { service, calls, clock } = relay();
   assert.equal(service.relayUpdateOffer(offer()), true);
   await settle();
-  assert.equal(calls[0].authorization, "current");
+  assert.equal(calls[0].authorization, 1_020_000);
   assert.equal(service.relayUpdateOffer(offer()), false, "same offer within a minute is not re-sent");
   clock.now += 61_000;
   assert.equal(service.relayUpdateOffer(offer()), true, "re-sent after a minute so an opening window is noticed");

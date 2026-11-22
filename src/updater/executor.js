@@ -699,8 +699,8 @@ class NativeReleaseExecutor {
 
   /**
    * Stage (download, verify, extract, preflight) and, when the signed window and a
-   * live authorization allow it, activate. `authorization: "current"` means the
-   * caller received this offer in the Hub's latest authenticated sync; without it
+   * live activation deadline allow it, activate. The authenticated poll delivers an
+   * absolute deadline alongside this exact signed envelope; without it
    * a verified release is only staged and reported as deferred.
    */
   async execute(envelope, { authorization = "none" } = {}) {
@@ -779,14 +779,14 @@ class NativeReleaseExecutor {
         ? activationDecision({ now: this.now(), activation: payload.activation, hubSerial: this.hubSerial(), attemptId, expiresAt: Date.parse(payload.expiresAt) })
         : { allowed: true, reason: "open", retryAt: null };
       // An offer obtained before download cannot authorize the later switch.
-      const live = this.authorizeOffline || (authorization === "current" && alreadyStaged);
+      const live = this.authorizeOffline || (alreadyStaged && Number.isSafeInteger(authorization) && authorization > this.now() && authorization <= now + 20_000);
       if (!decision.allowed || !live) {
         const reason = !decision.allowed ? decision.reason : "awaiting_current_authorization";
         this.#saveState({ phase: "staged", staged: { ...this.state.staged, reason, retryAt: decision.retryAt ? new Date(decision.retryAt).toISOString() : null },
           lastAttempt: this.#attempt(attempt, "staged", { result: `deferred_${reason}` }) });
         return { ok: true, idempotent: false, deferred: true, reason, status: this.status() };
       }
-      return await this.#activate({ payload, verified, previous, attempt, releasePath });
+      return await this.#activate({ payload, verified, previous, attempt, releasePath, authorization });
     } catch (error) {
       if (error?.simulatedPowerLoss === true) throw error;
       if (!attemptId || !payload) {
@@ -834,7 +834,7 @@ class NativeReleaseExecutor {
     visit(root);
   }
 
-  async #activate({ payload, verified, previous, attempt, releasePath }) {
+  async #activate({ payload, verified, previous, attempt, releasePath, authorization }) {
     const attemptId = payload.attemptId;
     const previousBuildId = path.basename(previous.resolved);
     let switched = false;
@@ -859,8 +859,11 @@ class NativeReleaseExecutor {
         lastAttempt: this.#attempt(attempt, "maintenance") });
       await this.stopService();
       serviceStopped = true;
-      const storeBackup = this.#backupStore(attemptId);
+      const storeBackup = this.#backupStore(`${attemptId}-${crypto.randomUUID()}`);
       this.#saveState({ storeBackup, lastAttempt: this.#attempt(attempt, "maintenance") });
+      if (!this.authorizeOffline && this.now() >= authorization) {
+        throw Object.assign(new Error("Activation authorization expired during maintenance"), { code: "ACTIVATION_LEASE_EXPIRED" });
+      }
       // Crossing the irreversible boundary: record intent (and burn the sequence
       // number) durably BEFORE the link moves, so a crash anywhere afterwards is
       // recoverable and a replay of this or any older release is refused.
@@ -895,6 +898,15 @@ class NativeReleaseExecutor {
           await this.startService();
           if (!await this.#health(previousBuildId)) throw new Error("The existing OS release failed its recovery health gate");
         } catch (rollbackError) { if (rollbackError?.simulatedPowerLoss === true) throw rollbackError; recoveryError = rollbackError; }
+      }
+      if (!switched && !recoveryError && error.code === "ACTIVATION_LEASE_EXPIRED") {
+        const reason = "awaiting_current_authorization";
+        const retries = attempt.retries + 1;
+        const deferredAttempt = { ...attempt, retries, attemptId: `${attemptId}-r${retries}` };
+        this.#saveState({ phase: "staged", staged: { ...this.state.staged, reason }, storeBackup: null,
+          lastAttempt: this.#attempt(deferredAttempt, "staged", { result: `deferred_${reason}` }) });
+        this.#retireOldBackups([]);
+        return { ok: true, deferred: true, reason, status: this.status() };
       }
       const existing = this.state.usedAttemptIds.filter((entry) => typeof entry === "string" || Date.parse(entry.expiresAt) > this.now());
       const used = [...existing.filter((entry) => (typeof entry === "string" ? entry : entry.attemptId) !== attemptId), { attemptId, expiresAt: payload.expiresAt }];

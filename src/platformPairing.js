@@ -506,7 +506,7 @@ class PlatformPairing {
     try {
       if (offer === undefined || offer === null || !this.applyUpdateOffer) return false;
       if (typeof offer !== "object" || Array.isArray(offer)
-        || Object.keys(offer).sort().join("\n") !== "envelope\nmode\nofferId"
+        || Object.keys(offer).sort().join("\n") !== "activationDeadlineMs\nenvelope\nmode\nofferId"
         || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(String(offer.offerId || ""))
         || !["stage", "activate"].includes(offer.mode)
         || !offer.envelope || typeof offer.envelope !== "object" || Array.isArray(offer.envelope)
@@ -520,7 +520,7 @@ class PlatformPairing {
       // (so a window opening is noticed), once a quarter-hour if the updater refused it.
       if (state.key === key && now - state.at < (state.rejected ? 15 * 60_000 : 60_000)) return false;
       state.key = key; state.at = now; state.inFlight = true;
-      void Promise.resolve(this.applyUpdateOffer(offer.envelope, offer.mode === "activate" ? "current" : "stage"))
+      void Promise.resolve(this.applyUpdateOffer(offer.envelope, offer.mode === "activate" && Number.isSafeInteger(offer.activationDeadlineMs) ? offer.activationDeadlineMs : "stage"))
         .then((reply) => { state.rejected = reply?.ok !== true; }, () => { state.rejected = false; /* timeout: install may be running */ })
         .finally(() => { state.inFlight = false; });
       return true;

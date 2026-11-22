@@ -314,7 +314,7 @@ function requestMatches(input) {
   if (input.operation === "status") return Object.keys(input).length === 1;
   const keys = Object.keys(input).sort().join("\n");
   if (input.operation !== "apply" || (keys !== "envelope\noperation" && keys !== "authorization\nenvelope\noperation")) return false;
-  if (Object.hasOwn(input, "authorization") && !["current", "stage"].includes(input.authorization)) return false;
+  if (Object.hasOwn(input, "authorization") && input.authorization !== "stage" && !Number.isSafeInteger(input.authorization)) return false;
   return Object.hasOwn(input, "envelope") && input.envelope && typeof input.envelope === "object"
     && !Array.isArray(input.envelope) && Object.keys(input.envelope).sort().join("\n") === "payload\nsignature";
 }
@@ -343,7 +343,7 @@ function createUpdaterControlServer({ socketPath = SOCKET_PATH, executor, groupI
       if (input.operation === "status") return reply({ ok: true, status: {
         ...executor.status(), trustState: executor.policy.enabled === true ? "ready" : "unprovisioned",
       } });
-      void executor.execute(input.envelope, { authorization: input.authorization === "current" ? "current" : "none" }).then(reply, () => reply({ ok: false, code: "UPDATE_FAILED" }));
+      void executor.execute(input.envelope, { authorization: input.authorization }).then(reply, () => reply({ ok: false, code: "UPDATE_FAILED" }));
     });
     socket.on("error", () => {});
   });
