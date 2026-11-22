@@ -525,7 +525,14 @@ class NativeReleaseExecutor {
     try {
       const headers = { Accept: "application/gzip, application/octet-stream" };
       if (resumeFrom > 0) headers.Range = `bytes=${resumeFrom}-`;
-      const response = await this.fetchImpl(payload.artifactUrl, { redirect: "error", signal: abort.signal, headers });
+      let response;
+      try { response = await this.fetchImpl(payload.artifactUrl, { redirect: "error", signal: abort.signal, headers }); }
+      catch (error) {
+        // A redirect is a policy violation (the reviewed origin never redirects); any other
+        // failure before the first byte is a transient network problem that may be retried.
+        const text = `${error?.message || ""} ${error?.cause?.message || ""}`.toLowerCase();
+        throw Object.assign(new Error("The approved signed release artifact could not be fetched"), { code: /redirect/.test(text) ? "ARTIFACT_FETCH_FAILED" : "DOWNLOAD_INTERRUPTED" });
+      }
       if (!response?.ok || response.url && new URL(response.url).hostname !== new URL(payload.artifactUrl).hostname) throw Object.assign(new Error("The approved signed release artifact could not be fetched"), { code: "ARTIFACT_FETCH_FAILED" });
       const declared = Number(response.headers?.get?.("content-length") || 0);
       if (declared > sizeBound) throw Object.assign(new Error("The signed release artifact exceeds its download bound"), { code: "ARTIFACT_TOO_LARGE" });
