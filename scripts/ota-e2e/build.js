@@ -26,12 +26,15 @@ const RELEASES = [
 ];
 
 const BAD_SERVER = `"use strict";
-// DISPOSABLE TEST CANDIDATE: writes household data through the real Store, then never becomes healthy.
+// DISPOSABLE TEST CANDIDATE: writes household data through the real Store (a revocation, a grant, queued
+// sync work that advances the sync cursor), then never becomes healthy.
 const path = require("node:path");
 const { Store } = require("./store");
 (async () => {
   const store = new Store(path.join(process.env.DINODIA_DATA_DIR, "dinodia.json"));
   store.state.security.revokedOperatorJtis["e2e-revoked-by-candidate"] = Date.now();
+  store.state.security.offlineAuthorisations["e2e-grant-by-candidate"] = { grantedBy: "candidate", at: Date.now() };
+  await store.ensureUpdaterStatusEvent({ phase: "active", trustState: "ready", activeReleaseVersion: "9.9.9", busy: false, lastAttempt: { attemptId: "e2e-queued-by-candidate", releaseId: "native-v2-e2e", phase: "active", result: "activated", updatedAt: new Date().toISOString() } }, Date.now());
   await store.persist();
   setInterval(() => {}, 1 << 30);
 })();

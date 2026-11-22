@@ -32,7 +32,7 @@ function mockStore({ breakReadBack = false } = {}) {
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       const body = Buffer.concat(chunks);
-      log.push({ method: req.method, url: req.url, ifNoneMatch: req.headers["if-none-match"] || null, authorized: /^AWS4-HMAC-SHA256 Credential=TESTKEY\//.test(req.headers.authorization || "") });
+      log.push({ method: req.method, url: req.url, ifNoneMatch: req.headers["if-none-match"] || null, cacheControl: req.headers["cache-control"] || null, authorized: /^AWS4-HMAC-SHA256 Credential=TESTKEY\//.test(req.headers.authorization || "") });
       if (!/^AWS4-HMAC-SHA256 Credential=TESTKEY\//.test(req.headers.authorization || "")) { res.writeHead(403); return res.end(); }
       if (req.headers["x-amz-content-sha256"] !== crypto.createHash("sha256").update(body).digest("hex")) { res.writeHead(400); return res.end(); }
       const key = req.url;
@@ -92,6 +92,8 @@ test("the tool publishes to the object store only after upload verification, dry
   assert.equal(store.log.length, 0);
   const done = await main([...base, "--env", "disposable-s3", "--execute"]);
   assert.equal(done.blob, "created"); assert.equal(done.record, "created");
+  assert.equal(store.log.find((e) => e.method === "PUT" && e.url.includes("/blobs/")).cacheControl, "public, max-age=31536000, immutable");
+  assert.equal(store.log.find((e) => e.method === "PUT" && e.url.includes("/manifests/")).cacheControl, "no-store");
   assert.ok(store.objects.has(`/release-bucket/blobs/${digest}.tar.gz`) && store.objects.has("/release-bucket/manifests/native-v2-abc.attempt-1.json"));
   const again = await main([...base, "--env", "disposable-s3", "--execute"]);
   assert.equal(again.blob, "already-identical");

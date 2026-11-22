@@ -73,7 +73,7 @@ function parseTarget(target) {
  * Upload one immutable object. Returns "created" or "already-identical"; throws if the key exists with
  * different bytes, or if read-back verification fails. Never overwrites.
  */
-async function putImmutable({ target, key, bytes, contentType, credentials, region = "auto", allowInsecureLoopback = false }) {
+async function putImmutable({ target, key, bytes, contentType, cacheControl = null, credentials, region = "auto", allowInsecureLoopback = false }) {
   const { bucket, endpoint } = parseTarget(target);
   const url = `${endpoint}/${bucket}/${key}`;
   const common = { credentials, region, allowInsecureLoopback };
@@ -83,7 +83,7 @@ async function putImmutable({ target, key, bytes, contentType, credentials, regi
   if (head.status === 200) outcome = "already-identical";
   else if (head.status !== 404) throw new Error(`object store HEAD failed (${head.status})`);
   if (outcome === "created") {
-    const put = await request({ method: "PUT", url, body: bytes, headers: { "content-type": contentType, "if-none-match": "*" }, ...common });
+    const put = await request({ method: "PUT", url, body: bytes, headers: { "content-type": contentType, "if-none-match": "*", ...(cacheControl ? { "cache-control": cacheControl } : {}) }, ...common });
     if (put.status === 412) outcome = "already-identical"; // lost a race: verified below
     else if (put.status < 200 || put.status >= 300) throw new Error(`object store PUT failed (${put.status})`);
   }

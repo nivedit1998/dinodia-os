@@ -188,16 +188,22 @@ async function waitHealthy(timeoutMs = 60_000) {
   await step("RELEASE GATE (real components): bad candidate C writes household data through the real Store, never becomes healthy → app-only rollback; the new data survives", async () => {
     const jtiBefore = { ...readStore().security.revokedOperatorJtis };
     assert.equal("e2e-revoked-by-candidate" in jtiBefore, false);
+    const cursorBefore = readStore().syncOutbox.nextSequence;
     const { measured } = await watched("update-B-to-C-rollback", async () => { await apply(readEnvelope("C")); return settle("C", { timeoutMs: 420_000 }); });
     const s = await status();
     assert.equal(s.phase, "rolled_back", JSON.stringify(s));
     assert.equal(activeBuild(), index.releases.B.releaseId, "application code is back on B");
     const store = readStore();
     assert.ok("e2e-revoked-by-candidate" in store.security.revokedOperatorJtis, "the revocation written while the candidate ran SURVIVED the rollback");
+    assert.ok("e2e-grant-by-candidate" in store.security.offlineAuthorisations, "a grant written by the candidate survived");
+    assert.ok(store.syncOutbox.events.some((e) => e.type === "update.status" && e.payload.attemptId === "e2e-queued-by-candidate"), "queued sync work written by the candidate survived");
+    assert.ok(store.syncOutbox.nextSequence > cursorBefore, "the sync cursor kept the candidate's forward progress");
     const h = await waitHealthy(); assert.equal(h.version, "2.1.0");
     const guarded = readState().storeBackup; assert.ok(guarded?.target && fs.existsSync(guarded.target), "guarded pre-update snapshot retained");
     const snapshot = JSON.parse(fs.readFileSync(guarded.target, "utf8"));
     assert.equal("e2e-revoked-by-candidate" in snapshot.security.revokedOperatorJtis, false, "…and it was NOT used to overwrite the Store");
+    assert.equal("e2e-grant-by-candidate" in snapshot.security.offlineAuthorisations, false);
+    assert.ok(snapshot.syncOutbox.nextSequence <= cursorBefore, "the snapshot has the OLD cursor — it was not restored");
     assert.equal(readState().highWatermarkSequence, 2, "anti-downgrade floor persisted across the rollback");
     assert.ok(["MANIFEST_REPLAYED", "SEQUENCE_NOT_NEWER", "RELEASE_PREVIOUSLY_ATTEMPTED"].includes((await apply(readEnvelope("C"))).code), "the rolled-back release cannot be re-applied");
     assert.equal(store.identity.serial, before.store.identity.serial, "identity preserved");

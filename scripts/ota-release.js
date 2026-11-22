@@ -383,8 +383,8 @@ async function publishR2(options, manifest, bytes, digest) {
   if (!options.execute) return { dryRun: true, ...plan, target: target.replace(/@.*/, "@<endpoint>") };
   const s3 = require("./ota-s3");
   const common = { target, credentials: s3.credentialsFromEnv(), allowInsecureLoopback: loopback };
-  const blob = await s3.putImmutable({ ...common, key: plan.blob, bytes, contentType: "application/gzip" });
-  const record = await s3.putImmutable({ ...common, key: plan.record, bytes: manifestBytes, contentType: "application/json" });
+  const blob = await s3.putImmutable({ ...common, key: plan.blob, bytes, contentType: "application/gzip", cacheControl: "public, max-age=31536000, immutable" });
+  const record = await s3.putImmutable({ ...common, key: plan.record, bytes: manifestBytes, contentType: "application/json", cacheControl: "no-store" });
   if (options.ledger) ledgerAppend(path.resolve(options.ledger), { event: "PUBLISHED", releaseId: manifest.payload.releaseId, attemptId: manifest.payload.attemptId, artifactSha256: digest, target: options.env });
   return { published: true, blob, record, blobKey: plan.blob, recordKey: plan.record };
 }
