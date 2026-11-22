@@ -641,3 +641,8 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, te
   #area-create-form, .section-actions { display: grid; grid-template-columns: 1fr; gap: 10px; }
   #area-create-form label { display: grid; gap: 6px; }
 }
+
+.brand-mark {
+  background: linear-gradient(145deg, #166b56, #0b5347);
+  box-shadow: 0 3px 8px rgb(11 83 71 / 24%);
+}
