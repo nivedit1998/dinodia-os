@@ -445,21 +445,17 @@ class NativeReleaseExecutor {
     }
   }
 
-  #atomicSymlink(target, suffix) {
+  #atomicSymlink(target, suffix, beforeRename = () => {}) {
     const temporary = `${this.currentLink}.${suffix}`;
     try { fs.unlinkSync(temporary); } catch (error) { if (error.code !== "ENOENT") throw error; }
     fs.symlinkSync(target, temporary);
+    try { beforeRename(); } catch (error) { fs.unlinkSync(temporary); throw error; }
     fs.renameSync(temporary, this.currentLink);
     fsyncDirectory(path.dirname(this.currentLink));
   }
 
-  #switchTo(releasePath, previous, attemptId) {
-    if (previous?.kind === "directory") {
-      const saved = `${this.currentLink}.legacy-${attemptId}`;
-      this.#saveState({ legacyPath: saved }); // intent first: recovery can find the legacy tree
-      fs.renameSync(this.currentLink, saved);
-    }
-    this.#atomicSymlink(releasePath, `candidate-${attemptId}`);
+  #switchTo(releasePath, attemptId, beforeRename) {
+    this.#atomicSymlink(releasePath, `candidate-${attemptId}`, beforeRename);
   }
 
   #copyEnvironment(candidateDir) {
@@ -737,6 +733,7 @@ class NativeReleaseExecutor {
       if (!safeComponent(payload.releaseId)) throw Object.assign(new Error("The release identity is invalid"), { code: "RELEASE_ID_INVALID" });
       const previous = this.#activeTarget();
       if (!previous) throw Object.assign(new Error("No current release exists to recover"), { code: "PREVIOUS_RELEASE_UNAVAILABLE" });
+      if (previous.kind !== "symlink") return { ok: false, code: "OTA_PREDECESSOR_LAYOUT_UNSUPPORTED", status: this.status() };
       releaseLock = this.#acquireLock();
       releasePath = path.join(this.releaseRoot, payload.releaseId);
       // Platform rejects an attempt whose reported phase moves backwards or leaves a terminal
@@ -839,6 +836,12 @@ class NativeReleaseExecutor {
     const previousBuildId = path.basename(previous.resolved);
     let switched = false;
     let serviceStopped = false;
+    const { staged, highWatermarkSequence, burnedReleaseIds } = this.state;
+    const checkDeadline = () => {
+      if (!this.authorizeOffline && this.now() >= authorization) {
+        throw Object.assign(new Error("Activation approval expired before switching"), { code: "ACTIVATION_LEASE_EXPIRED" });
+      }
+    };
     try {
       if (this.now() >= Date.parse(payload.expiresAt)) throw Object.assign(new Error("The signed authorization expired before activation"), { code: "AUTHORIZATION_EXPIRED" });
       const disk = fs.statfsSync(this.releaseRoot);
@@ -861,16 +864,14 @@ class NativeReleaseExecutor {
       serviceStopped = true;
       const storeBackup = this.#backupStore(`${attemptId}-${crypto.randomUUID()}`);
       this.#saveState({ storeBackup, lastAttempt: this.#attempt(attempt, "maintenance") });
-      if (!this.authorizeOffline && this.now() >= authorization) {
-        throw Object.assign(new Error("Activation authorization expired during maintenance"), { code: "ACTIVATION_LEASE_EXPIRED" });
-      }
+      checkDeadline();
       // Crossing the irreversible boundary: record intent (and burn the sequence
       // number) durably BEFORE the link moves, so a crash anywhere afterwards is
       // recoverable and a replay of this or any older release is refused.
       this.#saveState({ phase: "activating", highWatermarkSequence: Math.max(Number(this.state.highWatermarkSequence || 0), Number(payload.sequence || 0)),
         burnedReleaseIds: this.#burnRelease(payload.releaseId), staged: null,
         lastAttempt: this.#attempt(attempt, "activating") });
-      this.#switchTo(releasePath, previous, attemptId);
+      this.#switchTo(releasePath, attemptId, checkDeadline);
       switched = true;
       await this.startService();
       this.#saveState({ phase: "health_check", lastAttempt: this.#attempt(attempt, "health_check") });
@@ -903,7 +904,7 @@ class NativeReleaseExecutor {
         const reason = "awaiting_current_authorization";
         const retries = attempt.retries + 1;
         const deferredAttempt = { ...attempt, retries, attemptId: `${attemptId}-r${retries}` };
-        this.#saveState({ phase: "staged", staged: { ...this.state.staged, reason }, storeBackup: null,
+        this.#saveState({ phase: "staged", staged: { ...staged, reason }, highWatermarkSequence, burnedReleaseIds, storeBackup: null,
           lastAttempt: this.#attempt(deferredAttempt, "staged", { result: `deferred_${reason}` }) });
         this.#retireOldBackups([]);
         return { ok: true, deferred: true, reason, status: this.status() };

@@ -420,8 +420,24 @@ test("without a live authorization from the current sync, nothing activates", as
   assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
 });
 
-test("fleet activation must be delivered again after staging", async (t) => {
+test("OTA rejects a legacy directory before touching the running installation", async (t) => {
   const f = fixture(t);
+  fs.unlinkSync(f.currentLink);
+  fs.renameSync(f.oldRelease, f.currentLink);
+  const id = releaseId(2);
+  const result = await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }));
+  assert.equal(result.code, "OTA_PREDECESSOR_LAYOUT_UNSUPPORTED");
+  assert.equal(f.calls.stop, 0);
+  assert.equal(f.origin.requests.length, 0);
+  assert.equal(fs.lstatSync(f.currentLink).isDirectory(), true);
+});
+
+test("fleet activation must be delivered again after staging", async (t) => {
+  const clock = { now: fixedNow };
+  let expireAtSwitch = true;
+  const f = fixture(t, { clock, onPersist: (phase) => {
+    if (phase === "activating" && expireAtSwitch) clock.now += 20_000;
+  } });
   const strict = f.build({ authorizeOffline: false });
   const id = releaseId(2);
   const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
@@ -431,13 +447,11 @@ test("fleet activation must be delivered again after staging", async (t) => {
   assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
   assert.equal((await strict.execute(envelope)).deferred, true, "a paused offer must stay staged");
   assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
-  const stop = strict.stopService;
-  strict.stopService = async () => { await stop(); f.clock.now += 20_000; };
   const expired = await strict.execute(envelope, { authorization: fixedNow + 20_000 });
   assert.equal(expired.deferred, true);
   assert.equal(f.activeBuild(), f.oldId);
   assert.equal(f.calls.start, 1, "the existing release is restarted");
-  strict.stopService = stop;
+  expireAtSwitch = false;
   const activated = await strict.execute(envelope, { authorization: f.clock.now + 20_000 });
   assert.equal(activated.ok, true, JSON.stringify(activated));
   assert.equal(f.activeBuild(), id);

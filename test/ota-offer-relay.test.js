@@ -13,7 +13,7 @@ function relay({ apply, clock = { now: 1_000_000 } } = {}) {
   return { service, calls, clock };
 }
 const envelope = (attemptId = "attempt-1") => ({ payload: { attemptId }, signature: "s" });
-const offer = (extra = {}) => ({ offerId: "offer-1", mode: "activate", activationDeadlineMs: 1_020_000, envelope: envelope(), ...extra });
+const offer = (extra = {}) => ({ offerId: "offer-1", mode: "activate", activationLeaseMs: 20_000, envelope: envelope(), ...extra });
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
 test("a missing, null or malformed offer is ignored and can never break the heartbeat path", async () => {
