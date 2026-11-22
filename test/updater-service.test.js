@@ -297,7 +297,7 @@ test("installed updater package layout matches systemd and loads all modules fro
   const automationsDir = path.join(release, "src", "automations");
   fs.mkdirSync(updaterDir, { recursive: true });
   fs.mkdirSync(automationsDir, { recursive: true });
-  for (const name of ["service.js", "executor.js", "releaseManifest.js"]) {
+  for (const name of ["service.js", "executor.js", "releaseManifest.js", "rolloutPolicy.js"]) {
     fs.copyFileSync(path.join(__dirname, "..", "src", "updater", name), path.join(updaterDir, name));
   }
   fs.copyFileSync(path.join(__dirname, "..", "src", "automations", "constants.js"), path.join(automationsDir, "constants.js"));

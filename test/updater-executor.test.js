@@ -5,15 +5,18 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFileSync, spawn } = require("node:child_process");
 const zlib = require("node:zlib");
 const test = require("node:test");
-const { NativeReleaseExecutor, sealReleaseForRuntime } = require("../src/updater/executor");
+const { NativeReleaseExecutor, extractSafeUstarGzip, extractSafeUstarGzipFile, sealReleaseForRuntime, sha256File } = require("../src/updater/executor");
 const { canonicalJson } = require("../src/updater/releaseManifest");
 
 const fixedNow = Date.parse("2026-10-04T12:00:00.000Z");
 const keys = crypto.generateKeyPairSync("ed25519");
+const otherKeys = crypto.generateKeyPairSync("ed25519");
 const releaseId = (last) => `native-v2-${String(last).padStart(24, "0")}`;
+const HUB = "PI-TEST-1";
+const VALID_STATUS_PHASES = new Set(["idle", "downloading", "verifying", "staged", "maintenance", "activating", "health_check", "active", "rolled_back", "failed"]);
 
 function removeReadonlyTree(root) {
   if (!fs.existsSync(root)) return;
@@ -27,7 +30,61 @@ function removeReadonlyTree(root) {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
-function fixture(t, { healthFailures = [] } = {}) {
+function tarEntry({ name, data = Buffer.alloc(0), type = "0", linkName = "" }) {
+  const header = Buffer.alloc(512, 0);
+  const put = (offset, length, value) => Buffer.from(String(value)).copy(header, offset, 0, Math.min(length, Buffer.byteLength(String(value))));
+  const octal = (value, width) => value.toString(8).padStart(width - 1, "0") + "\0";
+  put(0, 100, name);
+  put(100, 8, octal(0o644, 8));
+  put(108, 8, octal(0, 8));
+  put(116, 8, octal(0, 8));
+  put(124, 12, octal(data.length, 12));
+  put(136, 12, octal(1, 12));
+  header.fill(32, 148, 156);
+  put(156, 1, type);
+  put(157, 100, linkName);
+  put(257, 6, "ustar\0");
+  put(263, 2, "00");
+  const checksum = header.reduce((sum, byte) => sum + byte, 0);
+  put(148, 8, `${checksum.toString(8).padStart(6, "0")}\0 `);
+  return Buffer.concat([header, data, Buffer.alloc((512 - data.length % 512) % 512, 0)]);
+}
+const tarGz = (...entries) => zlib.gzipSync(Buffer.concat([...entries.map(tarEntry), Buffer.alloc(1024, 0)]));
+
+/** Serves bytes like an object store: Range support, optional interruption, hostile variants. */
+function makeOrigin() {
+  const origin = { bytes: null, requests: [], interruptAfter: null, ignoreRange: false, badContentRange: false, redirectHost: null, status: 200 };
+  origin.fetch = async (url, init = {}) => {
+    origin.requests.push({ url, range: init.headers?.Range || null, redirect: init.redirect });
+    if (origin.status !== 200) return { ok: false, status: origin.status, headers: { get: () => null } };
+    const range = !origin.ignoreRange && init.headers?.Range ? /^bytes=(\d+)-$/.exec(init.headers.Range) : null;
+    const start = range ? Number(range[1]) : 0;
+    const slice = origin.bytes.subarray(start);
+    let offset = 0;
+    let sent = 0;
+    const limit = origin.interruptAfter;
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (limit !== null && sent >= limit) { controller.error(new Error("connection reset")); return; }
+        if (offset >= slice.length) { controller.close(); return; }
+        const piece = slice.subarray(offset, offset + 16 * 1024);
+        offset += piece.length; sent += piece.length;
+        controller.enqueue(new Uint8Array(piece));
+      },
+    });
+    const headers = new Map([["content-length", String(slice.length)]]);
+    if (range) headers.set("content-range", origin.badContentRange ? "bytes 0-1/2" : `bytes ${start}-${origin.bytes.length - 1}/${origin.bytes.length}`);
+    return { ok: true, status: range ? 206 : 200, url: origin.redirectHost ? `https://${origin.redirectHost}/x` : url, headers: { get: (name) => headers.get(String(name).toLowerCase()) ?? null }, body: stream };
+  };
+  return origin;
+}
+
+function below(version) {
+  const [major, minor] = version.split(".").map(Number);
+  return minor > 0 ? `${major}.${minor - 1}.99` : `${major - 1}.99.99`;
+}
+
+function fixture(t, { unhealthy = [], rollbackCompatible = true, restartsDuringProbation = [], limits = {}, clock = { now: fixedNow }, onPersist = null, hubSerial = HUB } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dinodia-updater-executor-"));
   t.after(() => removeReadonlyTree(root));
   const releaseRoot = path.join(root, "releases");
@@ -42,144 +99,408 @@ function fixture(t, { healthFailures = [] } = {}) {
   fs.writeFileSync(envPath, "DISPOSABLE_TEST_ONLY=value\n", { mode: 0o600 });
   const dataFile = path.join(root, "data", "dinodia.json");
   fs.mkdirSync(path.dirname(dataFile));
-  fs.writeFileSync(dataFile, "old-compatible-store\n", { mode: 0o600 });
+  const initialStore = { version: 3, identity: { serial: HUB }, grants: { alice: "granted" }, revocations: ["rev-1"], commands: ["cmd-1"], syncCursor: 10 };
+  fs.writeFileSync(dataFile, `${JSON.stringify(initialStore)}\n`, { mode: 0o600 });
   const statePath = path.join(root, "state", "updater.json");
   const policy = {
-    enabled: true,
-    approvedChannel: "stable",
-    targetArch: "aarch64",
-    apiVersion: 2,
-    storeSchemaVersion: 3,
-    signingKeyId: "disposable-test-only",
-    releaseSigningPublicKey: keys.publicKey,
-    allowedArtifactHosts: ["releases.example.invalid"],
-    minimumFreeBytes: 1024,
-    downloadTimeoutMs: 5_000,
+    enabled: true, approvedChannel: "stable", targetArch: "aarch64", apiVersion: 2, storeSchemaVersion: 3,
+    signingKeyId: "disposable-test-only", releaseSigningPublicKey: keys.publicKey, allowedArtifactHosts: ["releases.example.invalid"],
+    minimumFreeBytes: 1024, downloadTimeoutMs: 5_000,
   };
-  let archive = null;
-  let shouldBlockDownload = null;
-  const executor = new NativeReleaseExecutor({
-    policy,
-    releaseRoot,
-    currentLink,
-    statePath,
-    envPath,
-    dataFile,
-    now: () => fixedNow,
-    limits: { healthAttempts: 1, healthDelayMs: 0, archiveBytes: 4 * 1024 * 1024, expandedBytes: 8 * 1024 * 1024 },
-    fetchImpl: async (url) => {
-      const bytes = archive;
-      if (shouldBlockDownload) await shouldBlockDownload;
-      return { ok: true, url, headers: { get: () => String(bytes.length) }, arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) };
-    },
+  const origin = makeOrigin();
+  const calls = { stop: 0, start: 0, health: 0, rollbackCheck: 0 };
+  const writes = []; // household writes made while a candidate was live
+  let candidateWriteDone = new Set();
+  const config = { unhealthy: new Set(unhealthy), rollbackCompatible, restartsDuringProbation: new Set(restartsDuringProbation), restarts: 0 };
+  const build = () => new NativeReleaseExecutor({
+    policy, releaseRoot, currentLink, statePath, envPath, dataFile, now: () => clock.now, hubSerial: () => hubSerial, onPersist,
+    limits: { healthAttempts: 1, healthDelayMs: 0, probationChecks: 2, probationDelayMs: 0, archiveBytes: 4 * 1024 * 1024, expandedBytes: 8 * 1024 * 1024, ...limits },
+    fetchImpl: origin.fetch,
+    authorizeOffline: true,
     preflight: async (candidateDir, payload) => {
       assert.equal(fs.readFileSync(path.join(candidateDir, "marker"), "utf8"), payload.releaseId);
       assert.equal(fs.readFileSync(path.join(candidateDir, ".env"), "utf8"), "DISPOSABLE_TEST_ONLY=value\n");
       return payload.releaseId;
     },
-    storePreflight: async (candidateDir, payload) => {
-      assert.equal(fs.existsSync(candidateDir), true);
-      assert.equal(payload.storeSchemaVersion, 3);
-      return { ok: true };
-    },
-    stopService: async () => {},
-    startService: async () => {},
-    healthCheck: async (expected) => {
-      if (healthFailures.includes(expected) && fs.realpathSync(currentLink).endsWith(expected)) {
-        fs.writeFileSync(dataFile, "candidate-mutated-store\n");
-      }
+    storePreflight: async (candidateDir, payload) => { assert.equal(payload.storeSchemaVersion, 3); return { ok: true }; },
+    rollbackStoreCheck: async () => { calls.rollbackCheck += 1; return { ok: config.rollbackCompatible }; },
+    stabilityCheck: async (expected, baseline) => {
       const real = fs.realpathSync(currentLink);
-      const build = JSON.parse(fs.readFileSync(path.join(real, "BUILD.json"), "utf8"));
-      const healthy = build.buildId === expected && !healthFailures.includes(expected);
-      return { ok: healthy, mode: build.mode, buildId: build.buildId };
+      if (config.restartsDuringProbation.has(expected) && baseline) config.restarts += 1;
+      return { ok: path.basename(real) === expected, restarts: config.restarts };
+    },
+    stopService: async () => { calls.stop += 1; },
+    startService: async () => { calls.start += 1; },
+    healthCheck: async (expected) => {
+      calls.health += 1;
+      const real = fs.realpathSync(currentLink);
+      const buildRecord = JSON.parse(fs.readFileSync(path.join(real, "BUILD.json"), "utf8"));
+      if (buildRecord.buildId !== oldId && !candidateWriteDone.has(buildRecord.buildId)) {
+        // The candidate is live: the household keeps writing (a new revocation, a command, a cursor move).
+        candidateWriteDone.add(buildRecord.buildId);
+        const store = JSON.parse(fs.readFileSync(dataFile, "utf8"));
+        const tag = `live-write-${buildRecord.buildId.slice(-3)}`;
+        store.revocations.push(tag); store.commands.push(`cmd-${tag}`); store.syncCursor += 5;
+        fs.writeFileSync(dataFile, `${JSON.stringify(store)}\n`);
+        writes.push(tag);
+      }
+      const healthy = buildRecord.buildId === expected && !config.unhealthy.has(expected);
+      return { ok: healthy, mode: buildRecord.mode, buildId: buildRecord.buildId };
     },
     sleep: async () => {},
   });
-  function artifactFor(id) {
-    const source = path.join(root, `source-${id}`);
-    fs.mkdirSync(source);
-    fs.writeFileSync(path.join(source, "marker"), id);
-    const archivePath = path.join(root, `artifact-${id}.tar.gz`);
-    execFileSync("tar", ["--format=ustar", "--owner=0", "--group=0", "--numeric-owner", "-czf", archivePath, "-C", source, "."]);
-    return fs.readFileSync(archivePath);
-  }
-  function envelope(id, version, attempt, artifactBytes) {
-    archive = artifactBytes;
+  const executor = build();
+  const sourceFiles = (id, extra = []) => [
+    { name: "marker", data: Buffer.from(id) },
+    { name: "filler.bin", data: crypto.randomBytes(2048) },
+    ...extra,
+  ];
+  function artifactFor(id, extra = []) { return tarGz(...sourceFiles(id, extra)); }
+  function envelope(id, version, attempt, artifactBytes, overrides = {}, signer = keys.privateKey) {
+    origin.bytes = artifactBytes;
     const payload = {
-      version: 1,
-      releaseId: id,
-      releaseVersion: version,
-      channel: "stable",
-      targetArch: "aarch64",
-      minimumApiVersion: 2,
-      apiVersion: 2,
-      minimumStoreSchemaVersion: 3,
-      storeSchemaVersion: 3,
+      version: 2, releaseId: id, releaseVersion: version, channel: "stable", targetArch: "aarch64",
+      minimumApiVersion: 2, apiVersion: 2, minimumStoreSchemaVersion: 3, storeSchemaVersion: 3,
       artifactUrl: `https://releases.example.invalid/native/${id}.tar.gz`,
-      artifactSha256: crypto.createHash("sha256").update(artifactBytes).digest("hex"),
-      signingKeyId: "disposable-test-only",
-      releasedAt: "2026-10-04T11:00:00Z",
-      expiresAt: "2026-10-05T11:00:00Z",
-      rollbackPolicy: "restore-previous-release",
-      attemptId: attempt,
+      artifactSha256: crypto.createHash("sha256").update(artifactBytes).digest("hex"), artifactSize: artifactBytes.length,
+      signingKeyId: "disposable-test-only", releasedAt: "2026-10-04T11:00:00Z", expiresAt: "2026-10-05T11:00:00Z",
+      rollbackPolicy: "restore-previous-release-keep-store", attemptId: attempt,
+      sequence: 1, sourceCommit: "a".repeat(40), targetHubSerials: [HUB], minimumPredecessorVersion: "4.0.0", maximumPredecessorVersion: below(version),
+      storeWriteCompatibility: "backward-compatible-writes",
+      activation: { notBefore: "2026-10-04T10:00:00Z", jitterSeconds: 0, window: null },
+      ...overrides,
     };
-    return { payload, signature: crypto.sign(null, Buffer.from(canonicalJson(payload)), keys.privateKey).toString("base64url") };
+    return { payload, signature: crypto.sign(null, Buffer.from(canonicalJson(payload)), signer).toString("base64url") };
   }
-  return { root, releaseRoot, oldRelease, oldId, currentLink, statePath, dataFile, executor, artifactFor, envelope, setBlockedDownload(promise) { shouldBlockDownload = promise; } };
+  const readStore = () => JSON.parse(fs.readFileSync(dataFile, "utf8"));
+  return { root, releaseRoot, oldRelease, oldId, currentLink, statePath, dataFile, executor, build, artifactFor, envelope, origin, calls, writes, config, readStore, initialStore, clock,
+    state: () => JSON.parse(fs.readFileSync(statePath, "utf8")), activeBuild: () => JSON.parse(fs.readFileSync(path.join(currentLink, "BUILD.json"), "utf8")).buildId };
 }
 
-function unsafeTarGzip(name, contents) {
-  const data = Buffer.from(contents);
-  const header = Buffer.alloc(512, 0);
-  const put = (offset, length, value) => Buffer.from(String(value)).copy(header, offset, 0, Math.min(length, Buffer.byteLength(String(value))));
-  const octal = (value, width) => value.toString(8).padStart(width - 1, "0") + "\0";
-  put(0, 100, name);
-  put(100, 8, octal(0o644, 8));
-  put(108, 8, octal(0, 8));
-  put(116, 8, octal(0, 8));
-  put(124, 12, octal(data.length, 12));
-  put(136, 12, octal(1, 12));
-  header.fill(32, 148, 156);
-  put(156, 1, "0");
-  put(257, 6, "ustar\0");
-  put(263, 2, "00");
-  const checksum = header.reduce((sum, byte) => sum + byte, 0);
-  put(148, 8, `${checksum.toString(8).padStart(6, "0")}\0 `);
-  const padding = Buffer.alloc((512 - data.length % 512) % 512, 0);
-  return zlib.gzipSync(Buffer.concat([header, data, padding, Buffer.alloc(1024, 0)]));
-}
-
-test("executor activates a signed disposable release, reconciles exact retry, restores a failing candidate and forwards safely", async (t) => {
-  const f = fixture(t, { healthFailures: [releaseId(3)] });
-  const firstId = releaseId(2);
-  const first = f.envelope(firstId, "4.1.0", "attempt-00000001", f.artifactFor(firstId));
+test("a signed v2 release is staged, probation-checked and activated; exact retry is idempotent and leaves the Store alone", async (t) => {
+  const f = fixture(t);
+  const id = releaseId(2);
+  const first = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
   const activated = await f.executor.execute(first);
   assert.equal(activated.ok, true, JSON.stringify(activated));
   assert.equal(activated.status.phase, "active");
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.currentLink, "BUILD.json"), "utf8")).buildId, firstId);
+  assert.equal(f.activeBuild(), id);
   assert.equal(fs.readFileSync(path.join(f.currentLink, ".env"), "utf8"), "DISPOSABLE_TEST_ONLY=value\n");
-  const exactRetry = await f.executor.execute(first);
-  assert.equal(exactRetry.ok, true);
-  assert.equal(exactRetry.idempotent, true);
+  assert.equal(f.state().highWatermarkSequence, 1);
+  assert.equal(fs.statSync(fs.realpathSync(f.currentLink)).mode & 0o777, 0o555);
+  assert.equal(fs.existsSync(path.join(f.releaseRoot, ".downloads", `${first.payload.artifactSha256}.tar.gz`)), false, "verified archive removed once extracted");
+  const downloads = f.origin.requests.length;
+  const retry = await f.executor.execute(first);
+  assert.equal(retry.idempotent, true);
+  assert.equal(f.origin.requests.length, downloads, "an idempotent retry must not download again");
+  assert.ok(f.state().storeBackup.target, "a guarded backup is kept");
+  assert.equal(JSON.stringify(f.readStore().grants), JSON.stringify(f.initialStore.grants));
+});
 
-  const failingId = releaseId(3);
-  const failing = f.envelope(failingId, "4.2.0", "attempt-00000002", f.artifactFor(failingId));
-  const rejected = await f.executor.execute(failing);
+test("RELEASE GATE: a failed candidate is rolled back in code only; the latest household Store, revocations, commands and cursor survive", async (t) => {
+  const f = fixture(t, { unhealthy: [releaseId(3)] });
+  const good = releaseId(2);
+  assert.equal((await f.executor.execute(f.envelope(good, "4.1.0", "attempt-00000001", f.artifactFor(good), { sequence: 1 }))).ok, true);
+  const bad = releaseId(3);
+  const rejected = await f.executor.execute(f.envelope(bad, "4.2.0", "attempt-00000002", f.artifactFor(bad), { sequence: 2 }));
   assert.equal(rejected.ok, false);
   assert.equal(rejected.code, "CANDIDATE_HEALTH_FAILED");
   assert.equal(rejected.status.phase, "rolled_back");
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.currentLink, "BUILD.json"), "utf8")).buildId, firstId);
-  assert.equal(fs.readFileSync(f.dataFile, "utf8"), "old-compatible-store\n", "failed candidate data is replaced with the paired previous-release snapshot");
+  assert.equal(f.activeBuild(), good, "application code returned to the predecessor");
+  const store = f.readStore();
+  assert.ok(f.writes.length >= 2, "the candidate was live and the household wrote while it ran");
+  for (const tag of f.writes) {
+    assert.ok(store.revocations.includes(tag), `revocation ${tag} must survive the rollback`);
+    assert.ok(store.commands.includes(`cmd-${tag}`));
+  }
+  assert.ok(store.syncCursor > f.initialStore.syncCursor, "sync cursor kept its forward progress");
+  assert.ok(store.revocations.includes("rev-1"));
+  assert.notEqual(JSON.stringify(store), JSON.stringify(f.initialStore), "the old snapshot was NOT restored");
+  assert.ok(fs.existsSync(f.state().storeBackup.target), "the pre-update snapshot is retained only as a guarded manual-recovery file");
+  assert.equal(f.state().highWatermarkSequence, 2, "anti-downgrade state is independent of the application rollback");
 
-  const forwardId = releaseId(4);
-  const forward = f.envelope(forwardId, "4.3.0", "attempt-00000003", f.artifactFor(forwardId));
-  const recovered = await f.executor.execute(forward);
-  assert.equal(recovered.ok, true);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(f.currentLink, "BUILD.json"), "utf8")).buildId, forwardId);
-  const activeRoot = fs.realpathSync(f.currentLink);
-  assert.equal(fs.statSync(activeRoot).mode & 0o777, 0o555, "activated release root is traversable but not writable by the runtime account");
-  assert.equal(fs.statSync(activeRoot).mode & 0o022, 0, "activated release root is not group/world writable");
-  assert.equal(fs.statSync(path.join(activeRoot, "marker")).mode & 0o777, 0o444, "release payload is readable and immutable to the runtime account");
+  const replay = await f.executor.execute(f.envelope(bad, "4.2.0", "attempt-00000009", f.artifactFor(bad), { sequence: 3 }));
+  assert.equal(replay.code, "RELEASE_PREVIOUSLY_ATTEMPTED", "a rolled-back release cannot be silently re-offered");
+  const older = releaseId(4);
+  const stale = await f.executor.execute(f.envelope(older, "4.3.0", "attempt-00000010", f.artifactFor(older), { sequence: 2 }));
+  assert.equal(stale.code, "SEQUENCE_NOT_NEWER");
+  const forward = releaseId(5);
+  const recovered = await f.executor.execute(f.envelope(forward, "4.3.0", "attempt-00000011", f.artifactFor(forward), { sequence: 4 }));
+  assert.equal(recovered.ok, true, JSON.stringify(recovered));
+  assert.equal(f.activeBuild(), forward, "safe forward recovery from a fresh authorised release");
+  for (const tag of f.writes) assert.ok(f.readStore().revocations.includes(tag));
+});
+
+test("when the predecessor cannot read the candidate's Store, recovery goes FORWARD, never restores an old Store", async (t) => {
+  const f = fixture(t, { unhealthy: [releaseId(2)], rollbackCompatible: false });
+  const id = releaseId(2);
+  const result = await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "ROLLBACK_BLOCKED");
+  assert.equal(result.status.phase, "failed", "externally reported inside the pre-existing contract");
+  assert.equal(result.status.phaseDetail, "manual_recovery");
+  assert.equal(result.status.manualRecovery, true);
+  assert.equal(f.activeBuild(), id, "candidate stays linked because its Store is the newest data");
+  assert.equal(f.calls.start >= 2, true, "household service is brought back up on the candidate");
+  assert.ok(f.readStore().revocations.some((entry) => entry.startsWith("live-write")));
+  const next = releaseId(3);
+  const fixed = await f.executor.execute(f.envelope(next, "4.2.0", "attempt-00000002", f.artifactFor(next), { sequence: 2, minimumPredecessorVersion: "4.0.0", maximumPredecessorVersion: "4.1.0" }));
+  assert.equal(fixed.ok, true, JSON.stringify(fixed));
+  assert.equal(fixed.status.manualRecovery, false);
+});
+
+test("a candidate that restarts during probation is rolled back even though it answered health once", async (t) => {
+  const f = fixture(t, { restartsDuringProbation: [releaseId(2)] });
+  const id = releaseId(2);
+  const result = await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }));
+  assert.equal(result.code, "CANDIDATE_PROBATION_FAILED");
+  assert.equal(f.activeBuild(), f.oldId);
+  assert.ok(f.writes.every((tag) => f.readStore().revocations.includes(tag)));
+});
+
+test("authenticity, authorisation, compatibility and freshness failures never stop the service or move the link", async (t) => {
+  const cases = [
+    ["wrong signing key", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000001", f.artifactFor(id), {}, otherKeys.privateKey), "MANIFEST_SIGNATURE_INVALID"],
+    ["not targeted at this Hub", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000002", f.artifactFor(id), { targetHubSerials: ["PI-OTHER"] }), "HUB_NOT_AUTHORIZED"],
+    ["legacy v1 manifest", (f, id) => { const e = f.envelope(id, "4.1.0", "attempt-a0000003", f.artifactFor(id)); const payload = { version: 1, releaseId: e.payload.releaseId, releaseVersion: "4.1.0", channel: "stable", targetArch: "aarch64", minimumApiVersion: 2, apiVersion: 2, minimumStoreSchemaVersion: 3, storeSchemaVersion: 3, artifactUrl: e.payload.artifactUrl, artifactSha256: e.payload.artifactSha256, signingKeyId: "disposable-test-only", releasedAt: e.payload.releasedAt, expiresAt: e.payload.expiresAt, rollbackPolicy: "restore-previous-release", attemptId: "attempt-a0000003" }; return { payload, signature: crypto.sign(null, Buffer.from(canonicalJson(payload)), keys.privateKey).toString("base64url") }; }, "MANIFEST_VERSION_UNSUPPORTED"],
+    ["wrong architecture", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000004", f.artifactFor(id), { targetArch: "x86_64" }), "TARGET_OR_COMPATIBILITY_MISMATCH"],
+    ["wrong channel", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000005", f.artifactFor(id), { channel: "beta" }), "TARGET_OR_COMPATIBILITY_MISMATCH"],
+    ["incompatible predecessor", (f, id) => f.envelope(id, "4.9.0", "attempt-a0000006", f.artifactFor(id), { minimumPredecessorVersion: "4.5.0", maximumPredecessorVersion: "4.6.0" }), "PREDECESSOR_UNSUPPORTED"],
+    ["incompatible Store schema", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000007", f.artifactFor(id), { storeSchemaVersion: 9, minimumStoreSchemaVersion: 3 }), "TARGET_OR_COMPATIBILITY_MISMATCH"],
+    ["store writes not backward compatible", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000008", f.artifactFor(id), { storeWriteCompatibility: "migrates-forward-only" }), "STORE_COMPATIBILITY_UNSUPPORTED"],
+    ["expired offer", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000009", f.artifactFor(id), { releasedAt: "2026-10-01T00:00:00Z", expiresAt: "2026-10-02T00:00:00Z" }), "MANIFEST_EXPIRED_OR_UNBOUNDED"],
+    ["host not on the allowlist", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000010", f.artifactFor(id), { artifactUrl: "https://evil.example.invalid/a.tar.gz" }), "ARTIFACT_URL_INVALID"],
+    ["plain http origin", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000011", f.artifactFor(id), { artifactUrl: "http://releases.example.invalid/a.tar.gz" }), "ARTIFACT_URL_INVALID"],
+    ["rollback policy that restores data", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000012", f.artifactFor(id), { rollbackPolicy: "restore-previous-release" }), "ARTIFACT_POLICY_INVALID"],
+    ["not a newer version", (f, id) => f.envelope(id, "4.0.0", "attempt-a0000013", f.artifactFor(id), { minimumPredecessorVersion: "3.0.0", maximumPredecessorVersion: "3.9.9" }), "RELEASE_DOWNGRADE_OR_REPLAY"],
+    ["extra undeclared field", (f, id) => f.envelope(id, "4.1.0", "attempt-a0000014", f.artifactFor(id), { command: "reboot" }), "MANIFEST_SHAPE_INVALID"],
+  ];
+  for (const [name, build, code] of cases) {
+    await t.test(name, async (inner) => {
+      const f = fixture(inner);
+      const before = fs.readlinkSync(f.currentLink);
+      const result = await f.executor.execute(build(f, releaseId(2)));
+      assert.equal(result.ok, false);
+      assert.equal(result.code, code);
+      assert.equal(f.calls.stop, 0, "the service was never stopped");
+      assert.equal(fs.readlinkSync(f.currentLink), before);
+      assert.equal(f.origin.requests.length, 0, "nothing is downloaded for a rejected manifest");
+      assert.equal(JSON.stringify(f.readStore()), JSON.stringify(f.initialStore));
+    });
+  }
+});
+
+test("a rolled-back clock cannot revive an expired offer, even across a restart", async (t) => {
+  const clock = { now: fixedNow };
+  const f = fixture(t, { clock });
+  const id = releaseId(2);
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
+  assert.equal((await f.executor.execute(envelope)).ok, true);
+  clock.now = fixedNow - 6 * 3600_000; // wound back inside the offer's validity
+  const next = releaseId(3);
+  const reboot = f.build();
+  const result = await reboot.execute(f.envelope(next, "4.2.0", "attempt-00000002", f.artifactFor(next), { sequence: 2 }));
+  assert.equal(result.code, "CLOCK_ROLLED_BACK");
+});
+
+test("interrupted transfers resume from the exact byte and still verify the complete signed digest", async (t) => {
+  const f = fixture(t);
+  const id = releaseId(2);
+  const big = f.artifactFor(id, [{ name: "payload.bin", data: crypto.randomBytes(200 * 1024) }]);
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", big, { sequence: 1 });
+  f.origin.interruptAfter = 64 * 1024;
+  const interrupted = await f.executor.execute(envelope);
+  assert.equal(interrupted.code, "DOWNLOAD_INTERRUPTED");
+  const part = path.join(f.releaseRoot, ".downloads", `${envelope.payload.artifactSha256}.part`);
+  const partial = fs.statSync(part).size;
+  assert.ok(partial > 0 && partial < big.length);
+  assert.equal(f.calls.stop, 0);
+  f.origin.interruptAfter = null;
+  const resumed = await f.executor.execute(envelope);
+  assert.equal(resumed.ok, true, JSON.stringify(resumed));
+  assert.equal(f.origin.requests.at(-1).range, `bytes=${partial}-`);
+  assert.equal(f.origin.requests.every((request) => request.redirect === "error"), true);
+  assert.equal(f.activeBuild(), id);
+});
+
+test("hostile or broken origins are rejected: ignored ranges restart, bad ranges, oversize, redirects, errors, corruption", async (t) => {
+  await t.test("origin ignores Range and resends from zero", async (inner) => {
+    const f = fixture(inner);
+    const id = releaseId(2);
+    const bytes = f.artifactFor(id, [{ name: "payload.bin", data: crypto.randomBytes(100 * 1024) }]);
+    const envelope = f.envelope(id, "4.1.0", "attempt-b0000001", bytes, { sequence: 1 });
+    f.origin.interruptAfter = 32 * 1024;
+    assert.equal((await f.executor.execute(envelope)).code, "DOWNLOAD_INTERRUPTED");
+    f.origin.interruptAfter = null; f.origin.ignoreRange = true;
+    assert.equal((await f.executor.execute(envelope)).ok, true);
+  });
+  await t.test("origin returns the wrong byte range", async (inner) => {
+    const f = fixture(inner);
+    const id = releaseId(2);
+    const bytes = f.artifactFor(id, [{ name: "payload.bin", data: crypto.randomBytes(100 * 1024) }]);
+    const envelope = f.envelope(id, "4.1.0", "attempt-b0000002", bytes, { sequence: 1 });
+    f.origin.interruptAfter = 32 * 1024;
+    await f.executor.execute(envelope);
+    f.origin.interruptAfter = null; f.origin.badContentRange = true;
+    assert.equal((await f.executor.execute(envelope)).code, "ARTIFACT_RANGE_INVALID");
+  });
+  await t.test("digest mismatch removes the partial file and never installs", async (inner) => {
+    const f = fixture(inner);
+    const id = releaseId(2);
+    const bytes = f.artifactFor(id);
+    const envelope = f.envelope(id, "4.1.0", "attempt-b0000003", bytes, { sequence: 1, artifactSha256: "b".repeat(64) });
+    const result = await f.executor.execute(envelope);
+    assert.equal(result.code, "ARTIFACT_HASH_MISMATCH");
+    assert.equal(fs.readdirSync(path.join(f.releaseRoot, ".downloads")).length, 0);
+    assert.equal(f.calls.stop, 0);
+  });
+  await t.test("origin serves more than the signed size", async (inner) => {
+    const f = fixture(inner);
+    const id = releaseId(2);
+    const bytes = f.artifactFor(id);
+    const envelope = f.envelope(id, "4.1.0", "attempt-b0000004", bytes, { sequence: 1, artifactSize: bytes.length - 100 });
+    assert.equal((await f.executor.execute(envelope)).code, "ARTIFACT_TOO_LARGE");
+  });
+  await t.test("redirect to another host is refused", async (inner) => {
+    const f = fixture(inner);
+    const id = releaseId(2);
+    const envelope = f.envelope(id, "4.1.0", "attempt-b0000005", f.artifactFor(id), { sequence: 1 });
+    f.origin.redirectHost = "attacker.example.invalid";
+    assert.equal((await f.executor.execute(envelope)).code, "ARTIFACT_FETCH_FAILED");
+  });
+  await t.test("origin error status", async (inner) => {
+    const f = fixture(inner);
+    const id = releaseId(2);
+    const envelope = f.envelope(id, "4.1.0", "attempt-b0000006", f.artifactFor(id), { sequence: 1 });
+    f.origin.status = 503;
+    assert.equal((await f.executor.execute(envelope)).code, "ARTIFACT_FETCH_FAILED");
+  });
+  await t.test("insufficient disk space is refused before any download", async (inner) => {
+    const f = fixture(inner, { limits: { archiveBytes: 4 * 1024 * 1024 } });
+    f.executor.policy.minimumFreeBytes = Number.MAX_SAFE_INTEGER / 4;
+    const id = releaseId(2);
+    const envelope = f.envelope(id, "4.1.0", "attempt-b0000007", f.artifactFor(id), { sequence: 1 });
+    assert.equal((await f.executor.execute(envelope)).code, "INSUFFICIENT_UPDATE_SPACE");
+    assert.equal(f.origin.requests.length, 0);
+  });
+});
+
+test("an offer outside its signed window is staged and verified but not activated; it activates later without a second download", async (t) => {
+  const clock = { now: fixedNow };
+  const f = fixture(t, { clock });
+  const id = releaseId(2);
+  const window = { timeZone: "UTC", startMinute: 13 * 60, endMinute: 15 * 60 };
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1, activation: { notBefore: "2026-10-04T10:00:00Z", jitterSeconds: 0, window } });
+  const deferred = await f.executor.execute(envelope);
+  assert.equal(deferred.ok, true);
+  assert.equal(deferred.deferred, true);
+  assert.equal(deferred.reason, "outside_window");
+  assert.equal(deferred.status.phase, "staged");
+  assert.equal(deferred.status.deferred.retryAt, "2026-10-04T13:00:00.000Z");
+  assert.equal(f.calls.stop, 0, "staging never touches the running service");
+  assert.equal(f.activeBuild(), f.oldId);
+  assert.equal(f.origin.requests.length, 1);
+  const reboot = f.build();
+  assert.equal((await reboot.recoverInterruptedAttempt()).recovered, false, "a deferred stage survives restart");
+  clock.now = Date.parse("2026-10-04T13:30:00Z");
+  const done = await reboot.execute(envelope);
+  assert.equal(done.ok, true, JSON.stringify(done));
+  assert.equal(f.origin.requests.length, 1, "activation reused the staged, verified release");
+  assert.equal(f.activeBuild(), id);
+});
+
+test("without a live authorization from the current sync, nothing activates", async (t) => {
+  const f = fixture(t);
+  const strict = new NativeReleaseExecutor({ ...Object.fromEntries(Object.entries(f.executor).filter(() => false)), policy: f.executor.policy, releaseRoot: f.releaseRoot, currentLink: f.currentLink, statePath: f.statePath, envPath: path.join(f.root, "production.env"), dataFile: f.dataFile, now: () => fixedNow, hubSerial: () => HUB, fetchImpl: f.origin.fetch, limits: { healthAttempts: 1, healthDelayMs: 0, probationChecks: 1, probationDelayMs: 0 }, preflight: async (_d, p) => p.releaseId, storePreflight: async () => ({}), healthCheck: async () => ({ ok: true }), sleep: async () => {} });
+  const id = releaseId(2);
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
+  const result = await strict.execute(envelope, { authorization: "none" });
+  assert.equal(result.deferred, true);
+  assert.equal(result.reason, "awaiting_current_authorization");
+  assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
+});
+
+test("one installer at a time: concurrent offers and a live manual installer both lose to the first", async (t) => {
+  const f = fixture(t);
+  let release; const gate = new Promise((resolve) => { release = resolve; });
+  const original = f.origin.fetch;
+  f.origin.fetch = async (...args) => { await gate; return original(...args); };
+  const rebuilt = f.build();
+  const id = releaseId(2);
+  const first = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
+  const pending = rebuilt.execute(first);
+  await new Promise((resolve) => setImmediate(resolve));
+  const other = releaseId(3);
+  const concurrent = await rebuilt.execute(f.envelope(other, "4.2.0", "attempt-00000002", f.artifactFor(other), { sequence: 2 }));
+  assert.equal(concurrent.code, "UPDATE_ALREADY_RUNNING");
+  f.origin.bytes = original ? f.origin.bytes : null;
+  release();
+  await pending;
+
+  const blocker = spawn(process.execPath, ["-e", "setTimeout(()=>{}, 30000)"], { stdio: "ignore" });
+  t.after(() => blocker.kill());
+  const lock = path.join(path.dirname(f.statePath), "install.lock.d");
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, "owner"), `${blocker.pid}\n`);
+  const third = releaseId(4);
+  const conflict = await f.build().execute(f.envelope(third, "4.3.0", "attempt-00000003", f.artifactFor(third), { sequence: 3 }));
+  assert.equal(conflict.code, "INSTALLER_CONFLICT");
+  blocker.kill();
+  await new Promise((resolve) => blocker.once("exit", resolve));
+  const afterDeath = await f.build().execute(f.envelope(third, "4.3.0", "attempt-00000004", f.artifactFor(third), { sequence: 3 }));
+  assert.equal(afterDeath.ok, true, "a stale lock from a dead installer is reclaimed");
+});
+
+test("unsafe archives are rejected by both extractors and cannot activate", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dinodia-updater-archive-"));
+  t.after(() => removeReadonlyTree(root));
+  const hostile = {
+    "path traversal": tarGz({ name: "../escape", data: Buffer.from("x") }),
+    "absolute path": tarGz({ name: "/etc/cron.d/x", data: Buffer.from("x") }),
+    "symlink escaping the tree": tarGz({ name: "link", type: "2", linkName: "../../etc/passwd" }),
+    "absolute symlink": tarGz({ name: "link", type: "2", linkName: "/etc/passwd" }),
+    "private key material": tarGz({ name: "secrets/signing.pem", data: Buffer.from("x") }),
+    "environment file": tarGz({ name: ".env", data: Buffer.from("x") }),
+    "environment variant": tarGz({ name: "src/.env.local", data: Buffer.from("x") }),
+    "duplicate entries": tarGz({ name: "a", data: Buffer.from("1") }, { name: "a", data: Buffer.from("2") }),
+    "device node": tarGz({ name: "dev", type: "3" }),
+    "hard link": tarGz({ name: "hard", type: "1", linkName: "a" }),
+    "truncated gzip": tarGz({ name: "a", data: crypto.randomBytes(4096) }).subarray(0, 60),
+  };
+  let n = 0;
+  for (const [name, bytes] of Object.entries(hostile)) {
+    n += 1;
+    const sync = path.join(root, `sync-${n}`);
+    const stream = path.join(root, `stream-${n}`);
+    const file = path.join(root, `a-${n}.tar.gz`);
+    fs.writeFileSync(file, bytes);
+    assert.throws(() => extractSafeUstarGzip(bytes, sync), undefined, `buffered extractor must reject: ${name}`);
+    await assert.rejects(() => extractSafeUstarGzipFile(file, stream), undefined, `streaming extractor must reject: ${name}`);
+  }
+  assert.equal(fs.existsSync(path.join(root, "escape")), false);
+  const bomb = zlib.gzipSync(Buffer.concat([tarEntry({ name: "big", data: Buffer.alloc(6 * 1024 * 1024) }), Buffer.alloc(1024)]));
+  fs.writeFileSync(path.join(root, "bomb.tar.gz"), bomb);
+  await assert.rejects(() => extractSafeUstarGzipFile(path.join(root, "bomb.tar.gz"), path.join(root, "bomb-out"), { archiveBytes: 1 << 20, expandedBytes: 4 * 1024 * 1024, entries: 100 }), /expanded size bound/);
+
+  const template = path.join(root, "template-out");
+  fs.writeFileSync(path.join(root, "template.tar.gz"), tarGz({ name: ".env.example", data: Buffer.from("PUBLIC=template\n") }));
+  await extractSafeUstarGzipFile(path.join(root, "template.tar.gz"), template);
+  assert.equal(fs.readFileSync(path.join(template, ".env.example"), "utf8"), "PUBLIC=template\n", "the public .env.example template the fingerprint requires is allowed");
+  const good = tarGz({ name: "dir", type: "5" }, { name: "dir/file", data: crypto.randomBytes(100_000) }, { name: "dir/link", type: "2", linkName: "file" });
+  fs.writeFileSync(path.join(root, "good.tar.gz"), good);
+  const out = path.join(root, "good-out");
+  const result = await extractSafeUstarGzipFile(path.join(root, "good.tar.gz"), out);
+  assert.equal(result.entries, 3);
+  assert.equal(fs.readlinkSync(path.join(out, "dir", "link")), "file");
+  assert.equal(sha256File(path.join(out, "dir", "file")).length, 64);
+
+  const f = fixture(t);
+  const id = releaseId(2);
+  f.origin.bytes = hostile["path traversal"];
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", hostile["path traversal"], { sequence: 1 });
+  assert.equal((await f.executor.execute(envelope)).ok, false);
+  assert.equal(f.calls.stop, 0);
+  assert.equal(fs.existsSync(path.join(f.root, "escape")), false);
 });
 
 test("runtime sealing preserves the private environment mode and rejects links escaping the release", (t) => {
@@ -193,7 +514,6 @@ test("runtime sealing preserves the private environment mode and rejects links e
   assert.equal(fs.statSync(root).mode & 0o777, 0o555);
   assert.equal(fs.statSync(path.join(nested, "service.js")).mode & 0o777, 0o444);
   assert.equal(fs.statSync(path.join(root, ".env")).mode & 0o777, 0o600);
-
   const badRoot = `${root}-bad`;
   const other = `${root}-outside`;
   fs.mkdirSync(badRoot);
@@ -204,68 +524,80 @@ test("runtime sealing preserves the private environment mode and rejects links e
   assert.throws(() => sealReleaseForRuntime(badRoot), /outside its immutable root/);
 });
 
-test("manifest-only commands, invalid signature and unsafe archive paths cannot stop or switch the service", async (t) => {
-  const f = fixture(t);
-  const originalTarget = fs.readlinkSync(f.currentLink);
-  const id = releaseId(2);
-  const bytes = f.artifactFor(id);
-  const envelope = f.envelope(id, "4.1.0", "attempt-00000011", bytes);
-  let forged = { ...envelope, signature: Buffer.from("not a signature").toString("base64url") };
-  assert.equal((await f.executor.execute(forged)).ok, false);
-  assert.equal((await f.executor.execute({ command: "arbitrary-root-command" })).code, "MANIFEST_SHAPE_INVALID");
-  assert.equal(fs.readlinkSync(f.currentLink), originalTarget);
+// ---- exhaustive interruption matrix ------------------------------------------------------------
 
-  fs.writeFileSync(path.join(f.root, "escape"), "must never be extracted outside staging");
-  const malformed = unsafeTarGzip("../escape", "attacker-controlled-path");
-  const envelopeForBadArchive = f.envelope(releaseId(5), "4.1.0", "attempt-00000012", malformed);
-  const before = fs.readlinkSync(f.currentLink);
-  assert.equal((await f.executor.execute(envelopeForBadArchive)).ok, false);
-  assert.equal(fs.readlinkSync(f.currentLink), before);
-  assert.equal(fs.readFileSync(path.join(f.root, "escape"), "utf8"), "must never be extracted outside staging");
+function assertSafeAfterRestart(f, label) {
+  const state = f.state();
+  const link = fs.realpathSync(f.currentLink);
+  const build = JSON.parse(fs.readFileSync(path.join(link, "BUILD.json"), "utf8"));
+  assert.equal(path.basename(link), build.buildId, `${label}: link targets a complete release`);
+  assert.ok([f.oldId, releaseId(2)].includes(build.buildId), `${label}: link is the predecessor or the candidate`);
+  assert.ok(VALID_STATUS_PHASES.has(f.build().status().phase), `${label}: external phase stays inside the contract`);
+  assert.equal(["downloading", "verifying", "maintenance", "activating", "health_check", "probation", "rolling_back"].includes(state.phase), false, `${label}: no in-flight phase remains (${state.phase})`);
+  const store = f.readStore();
+  assert.equal(store.identity.serial, HUB, `${label}: identity preserved`);
+  assert.deepEqual(store.grants, f.initialStore.grants, `${label}: grants preserved, none resurrected`);
+  assert.ok(store.revocations.includes("rev-1"), `${label}: revocations preserved`);
+  for (const tag of f.writes) assert.ok(store.revocations.includes(tag), `${label}: household write ${tag} survived`);
+  assert.ok(store.syncCursor >= f.initialStore.syncCursor, `${label}: cursor never moves backwards`);
+  assert.ok(["active", "rolled_back", "failed", "manual_recovery", "idle", "staged"].includes(state.phase), `${label}: settled phase (${state.phase})`);
+  if (state.phase === "staged") assert.ok(state.staged && build.buildId === f.oldId, `${label}: a deferred stage never changes the running release`);
+  if (build.buildId === releaseId(2) && state.phase === "active") assert.equal(state.activeRelease.releaseId, releaseId(2));
+  return { state, build };
+}
+
+test("power loss after every durable state write: restart recovers to a verified release with all household data intact", async (t) => {
+  const counter = fixture(t);
+  let persists = 0;
+  const probe = fixture(t, { onPersist: () => { persists += 1; } });
+  const id = releaseId(2);
+  assert.equal((await probe.executor.execute(probe.envelope(id, "4.1.0", "attempt-00000001", probe.artifactFor(id), { sequence: 1 }))).ok, true);
+  assert.ok(persists >= 10, `expected many persisted transitions, saw ${persists}`);
+  void counter;
+  for (let crashAt = 1; crashAt <= persists; crashAt += 1) {
+    await t.test(`crash immediately after durable write #${crashAt}`, async (inner) => {
+      let seen = 0;
+      const f = fixture(inner, { onPersist: (phase) => { seen += 1; if (seen === crashAt) throw Object.assign(new Error(`power loss after ${phase}`), { simulatedPowerLoss: true }); } });
+      const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
+      await assert.rejects(() => f.executor.execute(envelope), /power loss/);
+      const reboot = f.build();
+      const recovered = await reboot.recoverInterruptedAttempt();
+      assert.equal(recovered.ok, true, `recovery must succeed (#${crashAt})`);
+      const { state } = assertSafeAfterRestart(f, `#${crashAt}`);
+      if (state.phase === "active") assert.equal(state.highWatermarkSequence, 1);
+      // Whatever happened, a fresh authorised newer release can always proceed afterwards.
+      const next = releaseId(3);
+      const forward = await f.build().execute(f.envelope(next, "4.2.0", `attempt-0000f${String(crashAt).padStart(3, "0")}`, f.artifactFor(next), { sequence: 2, minimumPredecessorVersion: "4.0.0", maximumPredecessorVersion: "4.1.0" }));
+      assert.equal(forward.ok, true, `forward recovery after crash #${crashAt}: ${JSON.stringify(forward)}`);
+    });
+  }
 });
 
-test("one concurrent update wins and interrupted activation restores the recorded prior release", async (t) => {
-  const f = fixture(t);
-  let resume;
-  const blocked = new Promise((resolve) => { resume = resolve; });
-  f.setBlockedDownload(blocked);
-  const id = releaseId(2);
-  const pending = f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000021", f.artifactFor(id)));
-  await new Promise((resolve) => setImmediate(resolve));
-  const concurrent = await f.executor.execute(f.envelope(releaseId(3), "4.2.0", "attempt-00000022", f.artifactFor(releaseId(3))));
-  assert.equal(concurrent.code, "UPDATE_ALREADY_RUNNING");
-  resume();
-  const pendingResult = await pending;
-  assert.equal(pendingResult.ok, true, JSON.stringify(pendingResult));
+test("power loss between service operations (stop/start/switch) never loses data or leaves an unusable link", async (t) => {
+  for (const [name, hook] of [["stop", "stopService"], ["start", "startService"]]) {
+    for (const nth of [1, 2, 3]) {
+      await t.test(`crash during ${name} call #${nth}`, async (inner) => {
+        const f = fixture(inner, { unhealthy: nth === 3 ? [releaseId(2)] : [] });
+        let count = 0;
+        const inject = (original) => async () => { count += 1; if (count === nth) throw Object.assign(new Error("power loss"), { simulatedPowerLoss: true }); return original(); };
+        f.executor[hook] = inject(f.executor[hook]);
+        const id = releaseId(2);
+        const outcome = await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 })).catch((error) => ({ crashed: error.simulatedPowerLoss === true }));
+        if (outcome.crashed) {
+          assert.equal((await f.build().recoverInterruptedAttempt()).ok, true);
+        }
+        assertSafeAfterRestart(f, `${name}#${nth}`);
+      });
+    }
+  }
+});
 
-  const prior = { kind: "symlink", target: path.join(f.releaseRoot, f.oldId), resolved: path.join(f.releaseRoot, f.oldId) };
-  const backupRoot = path.join(path.dirname(f.statePath), "store-backups");
-  fs.mkdirSync(backupRoot, { recursive: true });
-  const storeBackupPath = path.join(backupRoot, "attempt-interrupted.json");
-  fs.writeFileSync(storeBackupPath, "pre-interruption-store\n", { mode: 0o600 });
-  const backupStat = fs.statSync(f.dataFile);
-  const storeBackup = {
-    kind: "file", target: storeBackupPath,
-    sha256: crypto.createHash("sha256").update(fs.readFileSync(storeBackupPath)).digest("hex"),
-    size: fs.statSync(storeBackupPath).size,
-    uid: backupStat.uid, gid: backupStat.gid, mode: backupStat.mode & 0o777,
-  };
-  const interruptedId = releaseId(9);
-  fs.mkdirSync(path.join(f.releaseRoot, interruptedId), { recursive: true });
-  fs.writeFileSync(path.join(f.releaseRoot, interruptedId, "BUILD.json"), JSON.stringify({ buildId: interruptedId, packageVersion: "9.0.0", mode: "native-v2" }));
-  const replacement = `${f.currentLink}.interrupted`;
-  fs.symlinkSync(path.join(f.releaseRoot, interruptedId), replacement);
-  fs.renameSync(replacement, f.currentLink);
-  fs.writeFileSync(f.statePath, JSON.stringify({ version: 1, phase: "health_check", activeRelease: { releaseId: id, releaseVersion: "4.1.0", manifestDigest: "test" }, usedAttemptIds: [], previousTarget: prior, previousBuildId: f.oldId, storeBackup, lastAttempt: { attemptId: "attempt-interrupted", releaseId: interruptedId, phase: "health_check" } }));
-  const recovery = new (require("../src/updater/executor").NativeReleaseExecutor)({
-    policy: { enabled: true }, releaseRoot: f.releaseRoot, currentLink: f.currentLink, statePath: f.statePath,
-    envPath: path.join(f.root, "production.env"), dataFile: f.dataFile, now: () => fixedNow, fetchImpl: async () => { throw new Error("unused"); },
-    preflight: async () => "unused", storePreflight: async () => ({}), stopService: async () => {}, startService: async () => {},
-    healthCheck: async (expected) => ({ ok: true, mode: "native-v2", buildId: expected }),
-  });
-  const restored = await recovery.recoverInterruptedAttempt();
-  assert.equal(restored.ok, true);
-  assert.equal(restored.recovered, true);
-  assert.equal(fs.readlinkSync(f.currentLink), prior.target);
-  assert.equal(fs.readFileSync(f.dataFile, "utf8"), "pre-interruption-store\n");
+test("status always reports a phase from the existing Hub/Platform contract", async (t) => {
+  const f = fixture(t, { unhealthy: [releaseId(2)], rollbackCompatible: false });
+  const id = releaseId(2);
+  const result = await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }));
+  assert.ok(VALID_STATUS_PHASES.has(result.status.phase));
+  assert.ok(VALID_STATUS_PHASES.has(result.status.lastAttempt.phase));
+  assert.match(result.status.lastAttempt.result, /^[a-z_]+$/);
+  assert.equal(JSON.stringify(result.status).includes("http"), false, "no URL or path leaks into status");
 });

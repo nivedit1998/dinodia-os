@@ -72,7 +72,7 @@ function upsertShapeKey(event) {
 }
 
 class PlatformPairing {
-  constructor({ store, vault, identityBroker = null, apiUrl = "", serial, nativeApiPort = 8123, intervalMs = 120000, heartbeatIntervalMs = 120000, requestTimeoutMs = 15000, syncRequestTimeoutMs = 70000, runtime, getLanEndpoint = null, getLanTlsIdentity = null, acknowledgeLanTlsIdentity = null, getUpdaterStatus = null, getCloudflareStatus = null, reconcileTenantDeviceRemoval = null, reconcileAuthorizedPropertyInventory = null, getAreaSnapshot, getHeatingUsage, getHeatingUsageResetAck, getElectricUsage, getElectricUsageResetAck, getActivityIncidents, getAlexaCatalog, acceptOfflineAuthorisations, onSyncResult, onOperatorCredentialStateChange, onBackupRecoveryComplete, logger = console, fetchImpl = fetch, clock = () => Date.now() } = {}) {
+  constructor({ store, vault, identityBroker = null, apiUrl = "", serial, nativeApiPort = 8123, intervalMs = 120000, heartbeatIntervalMs = 120000, requestTimeoutMs = 15000, syncRequestTimeoutMs = 70000, runtime, getLanEndpoint = null, getLanTlsIdentity = null, acknowledgeLanTlsIdentity = null, getUpdaterStatus = null, applyUpdateOffer = null, getCloudflareStatus = null, reconcileTenantDeviceRemoval = null, reconcileAuthorizedPropertyInventory = null, getAreaSnapshot, getHeatingUsage, getHeatingUsageResetAck, getElectricUsage, getElectricUsageResetAck, getActivityIncidents, getAlexaCatalog, acceptOfflineAuthorisations, onSyncResult, onOperatorCredentialStateChange, onBackupRecoveryComplete, logger = console, fetchImpl = fetch, clock = () => Date.now() } = {}) {
     this.store = store;
     this.vault = vault;
     this.identityBroker = identityBroker;
@@ -104,6 +104,10 @@ class PlatformPairing {
     this.getLanTlsIdentity = getLanTlsIdentity || (() => null);
     this.acknowledgeLanTlsIdentity = acknowledgeLanTlsIdentity || (() => false);
     this.getUpdaterStatus = getUpdaterStatus || (async () => null);
+    // OTA: an optional, bounded offer carried on the existing authenticated heartbeat
+    // response. The Hub only relays it to the root-owned updater, which alone decides.
+    this.applyUpdateOffer = typeof applyUpdateOffer === "function" ? applyUpdateOffer : null;
+    this.updateOfferState = { key: null, at: 0, rejected: false, inFlight: false };
     this.getCloudflareStatus = getCloudflareStatus || (() => null);
     this.reconcileTenantDeviceRemoval = reconcileTenantDeviceRemoval;
     this.reconcileAuthorizedPropertyInventory = reconcileAuthorizedPropertyInventory;
@@ -491,6 +495,38 @@ class PlatformPairing {
     return { paired: true, version: Number(delivery.version) };
   }
 
+  /**
+   * Relay a Platform update offer to the isolated updater. This never throws into the
+   * heartbeat path, never blocks it (an install can take minutes), tolerates a missing
+   * or malformed offer, and de-duplicates by offer and attempt so a repeated offer is
+   * cheap. Authorization ("current") is granted only for offers delivered in THIS
+   * authenticated exchange and only when Platform marked them `activate`.
+   */
+  relayUpdateOffer(offer, updaterStatus = null) {
+    try {
+      if (offer === undefined || offer === null || !this.applyUpdateOffer) return false;
+      if (typeof offer !== "object" || Array.isArray(offer)
+        || Object.keys(offer).sort().join("\n") !== "envelope\nmode\nofferId"
+        || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(String(offer.offerId || ""))
+        || !["stage", "activate"].includes(offer.mode)
+        || !offer.envelope || typeof offer.envelope !== "object" || Array.isArray(offer.envelope)
+        || Object.keys(offer.envelope).sort().join("\n") !== "payload\nsignature"
+        || Buffer.byteLength(JSON.stringify(offer), "utf8") > 16 * 1024) return false;
+      if (updaterStatus?.busy === true || this.updateOfferState.inFlight) return false;
+      const key = `${offer.offerId}:${offer.mode}:${String(offer.envelope.payload?.attemptId || "")}`;
+      const now = this.clock();
+      const state = this.updateOfferState;
+      // Re-sending an unchanged offer is wasted work: once a minute if it was accepted
+      // (so a window opening is noticed), once a quarter-hour if the updater refused it.
+      if (state.key === key && now - state.at < (state.rejected ? 15 * 60_000 : 60_000)) return false;
+      state.key = key; state.at = now; state.inFlight = true;
+      void Promise.resolve(this.applyUpdateOffer(offer.envelope, offer.mode === "activate" ? "current" : "stage"))
+        .then((reply) => { state.rejected = reply?.ok !== true; }, () => { state.rejected = false; /* timeout: install may be running */ })
+        .finally(() => { state.inFlight = false; });
+      return true;
+    } catch { return false; }
+  }
+
   async publishSignedHeartbeat(nativeIdentity) {
     return this.withLanEndpointReport(async () => {
       const requestRevision = this.endpointHeartbeatRequestRevision;
@@ -821,6 +857,7 @@ class PlatformPairing {
       if (Array.isArray(result.offlineAuthorisations)) await this.acceptOfflineAuthorisations(result.offlineAuthorisations);
       const updaterStatus = await this.getUpdaterStatus().catch(() => null);
       if (updaterStatus) await this.store.ensureUpdaterStatusEvent?.(updaterStatus, this.clock());
+      this.relayUpdateOffer(result.updateOffer, updaterStatus);
       let syncState = this.store.getSyncOutbox();
       const serverCloudConfigurationRevision = Number(result.cloudConfigurationRevision ?? syncState.cloudRevision ?? 0);
       const serverAcknowledgedCloudRevision = Number(result.acknowledgedCloudRevision ?? syncState.cloudRevision ?? 0);

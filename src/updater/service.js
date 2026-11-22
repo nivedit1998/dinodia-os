@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
-const { NativeReleaseExecutor } = require("./executor");
+const { NativeReleaseExecutor, sha256File } = require("./executor");
 const { NATIVE_AUTOMATION_STORE_VERSION } = require("../automations/constants");
 
 const POLICY_PATH = "/etc/dinodia-os/updater-policy.json";
@@ -95,7 +95,25 @@ function packageSourceFingerprint(sourceDir) {
   return `native-v2-${hash.digest("hex").slice(0, 24)}`;
 }
 
-function preflightCandidate(sourceDir, payload, { identityPath = IDENTITY_PATH } = {}) {
+// OTA replaces only the Node application tree. Anything that is applied to the
+// host or to the Hive/Docker runtime by the root installer is out of OTA scope,
+// so a candidate must not differ from its predecessor in those files.
+const HOST_SCOPE_PATHS = ["requirements-hive.in", "requirements-hive.lock", "Dockerfile", "docker-compose.yml", "docker", "systemd/dinodia-os.service", "systemd/dinodia-identityd.service", "systemd/dinodia-os-backup.service", "systemd/dinodia-os-backup.timer", "systemd/dinodia-setup-discovery-sync.service", "systemd/dinodia-setup-discovery-sync.timer", "scripts/install-pi.sh"];
+
+function hostScopeDigest(releaseDir) {
+  const hash = crypto.createHash("sha256");
+  const visit = (relative) => {
+    const absolute = path.join(releaseDir, relative);
+    const stat = fs.lstatSync(absolute, { throwIfNoEntry: false });
+    if (!stat) { hash.update(`${relative}\0absent\0`); return; }
+    if (stat.isDirectory()) { for (const name of fs.readdirSync(absolute).sort()) visit(path.posix.join(relative, name)); return; }
+    hash.update(`${relative}\0`).update(stat.isSymbolicLink() ? fs.readlinkSync(absolute) : fs.readFileSync(absolute)).update("\0");
+  };
+  for (const relative of HOST_SCOPE_PATHS) visit(relative);
+  return hash.digest("hex");
+}
+
+function preflightCandidate(sourceDir, payload, { identityPath = IDENTITY_PATH, previousReleasePath = null } = {}) {
   const values = parseProductionEnv(path.join(sourceDir, ".env"));
   if (values.get("NODE_ENV") !== "production" || String(values.get("DINODIA_PLATFORM_API_URL") || "").replace(/\/$/, "") !== "https://dinodia-platform-v2.vercel.app") throw new Error("candidate production origin is incompatible");
   for (const forbidden of ["DINODIA_ADMIN_TOKEN", "DINODIA_HA_TOKEN", "DINODIA_PLATFORM_TOKEN", "DINODIA_PLATFORM_BOOTSTRAP_SECRET", "DINODIA_HA_PORT", "DINODIA_HUB_AGENT_PORT", "DINODIA_HA_HOST", "DINODIA_PLATFORM_HEARTBEAT_URL", "DINODIA_STATE_CHANGE_URL", "DINODIA_STATE_CHANGE_SECRET", "DINODIA_HA_USERNAME", "STAGE1_INTERNAL_OPERATOR_DAY_SESSION"]) if (values.has(forbidden)) throw new Error("candidate has forbidden compatibility authority");
@@ -109,6 +127,9 @@ function preflightCandidate(sourceDir, payload, { identityPath = IDENTITY_PATH }
   const identity = JSON.parse(fs.readFileSync(path.join(identityPath, "identity.json"), "utf8"));
   if (!identity.serial || !Number.isInteger(Number(identity.generation)) || Number(identity.generation) < 1) throw new Error("enrolled identity is incomplete");
   const buildId = packageSourceFingerprint(sourceDir);
+  if (previousReleasePath && hostScopeDigest(sourceDir) !== hostScopeDigest(previousReleasePath)) {
+    throw new Error("candidate changes host-scope files that an OTA application update cannot apply");
+  }
   if (buildId !== payload.releaseId || !Number.isSafeInteger(payload.minimumStoreSchemaVersion)
     || payload.minimumStoreSchemaVersion < 1 || payload.storeSchemaVersion !== NATIVE_AUTOMATION_STORE_VERSION
     || payload.minimumStoreSchemaVersion > NATIVE_AUTOMATION_STORE_VERSION) {
@@ -152,10 +173,86 @@ const [candidateDir, storePath, expectedVersion, minimumVersion] = process.argv.
 })().catch(() => { process.stderr.write("STORE_PREFLIGHT_FAILED"); process.exitCode = 1; });
 `;
 
+// Proves the PREDECESSOR can read and re-persist a Store written by the
+// candidate without losing a single recorded value. This is the gate that lets
+// an application rollback leave the newest household data in place.
+const PREDECESSOR_LOAD_SCRIPT = String.raw`
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const [releaseDir, storePath] = process.argv.slice(1);
+const IGNORED = new Set(["updatedAt", "persistedAt", "lastPersistedAt"]);
+function missing(before, after, trail, out) {
+  if (out.length > 0) return;
+  if (before === null || typeof before !== "object") {
+    if (JSON.stringify(before) !== JSON.stringify(after)) out.push(trail);
+    return;
+  }
+  if (after === null || typeof after !== "object" || Array.isArray(before) !== Array.isArray(after)) { out.push(trail); return; }
+  for (const key of Object.keys(before)) {
+    if (IGNORED.has(key)) continue;
+    if (!(key in after)) { out.push(trail + "/" + key); return; }
+    missing(before[key], after[key], trail + "/" + key, out);
+    if (out.length > 0) return;
+  }
+}
+(async () => {
+  const before = JSON.parse(fs.readFileSync(storePath, "utf8"));
+  const { Store } = require(path.join(releaseDir, "src", "store.js"));
+  const { NATIVE_AUTOMATION_STORE_VERSION } = require(path.join(releaseDir, "src", "automations", "constants.js"));
+  if (!Number.isSafeInteger(Number(before.version)) || Number(before.version) > Number(NATIVE_AUTOMATION_STORE_VERSION)) throw new Error("PREDECESSOR_STORE_VERSION_UNSUPPORTED");
+  const store = new Store(storePath);
+  await store.persist();
+  const after = JSON.parse(fs.readFileSync(storePath, "utf8"));
+  const lost = [];
+  missing(before, after, "", lost);
+  if (lost.length > 0) throw new Error("PREDECESSOR_WOULD_LOSE_DATA");
+  process.stdout.write(JSON.stringify({ ok: true, version: Number(after.version) }));
+})().catch((error) => { process.stderr.write(String(error && error.message || "PREDECESSOR_LOAD_FAILED").slice(0, 80)); process.exitCode = 1; });
+`;
+
+function runAsOs(args, { scratch, runAsServiceUser, serviceUser, timeoutMs }) {
+  return runAsServiceUser
+    ? spawnSync("/usr/sbin/runuser", ["-u", serviceUser, "--", process.execPath, ...args], {
+      encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024, env: { PATH: "/usr/bin:/bin", HOME: scratch, LANG: "C" },
+    })
+    : spawnSync(process.execPath, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024,
+      env: { PATH: process.env.PATH || "/usr/bin:/bin", HOME: scratch, LANG: "C" } });
+}
+
+/**
+ * Copy the real Store, let the predecessor load+persist the copy, and require
+ * that nothing the Store recorded is lost. Used both before activation (against
+ * the candidate-written copy) and again at rollback time (against the live Store).
+ */
+function checkPredecessorLoadsStore({ previousReleasePath, storeFile, scratchRoot, serviceUser = "dinodia", runAsServiceUser = process.getuid?.() === 0, timeoutMs = 20_000 }) {
+  if (!previousReleasePath || !path.isAbsolute(previousReleasePath)) return { ok: false };
+  const sourceStat = fs.lstatSync(storeFile, { throwIfNoEntry: false });
+  if (!sourceStat) return { ok: true, version: null };
+  if (!sourceStat.isFile() || sourceStat.isSymbolicLink() || sourceStat.size > 64 * 1024 * 1024) return { ok: false };
+  fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o711 });
+  const scratch = fs.mkdtempSync(path.join(scratchRoot, "predecessor-store-"));
+  const copyPath = path.join(scratch, "dinodia.json");
+  try {
+    fs.copyFileSync(storeFile, copyPath, fs.constants.COPYFILE_EXCL);
+    if (runAsServiceUser) {
+      const account = spawnSync("/usr/bin/id", ["-u", serviceUser], { encoding: "utf8", timeout: 2_000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
+      const group = spawnSync("/usr/bin/id", ["-g", serviceUser], { encoding: "utf8", timeout: 2_000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
+      if (account.status !== 0 || group.status !== 0) return { ok: false };
+      const uid = Number(account.stdout.trim()); const gid = Number(group.stdout.trim());
+      fs.chownSync(scratch, uid, gid); fs.chmodSync(scratch, 0o700);
+      fs.chownSync(copyPath, uid, gid); fs.chmodSync(copyPath, 0o600);
+    }
+    const result = runAsOs(["-e", PREDECESSOR_LOAD_SCRIPT, path.resolve(previousReleasePath), copyPath], { scratch, runAsServiceUser, serviceUser, timeoutMs });
+    if (result.error || result.status !== 0 || !/^\{"ok":true,"version":\d+\}$/.test(result.stdout || "")) return { ok: false };
+    return { ok: true, version: JSON.parse(result.stdout).version };
+  } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
+}
+
 /** Run the candidate Store migration against a disposable copy as the OS user. */
 function preflightStoreCopy(candidateDir, dataFile, payload, {
   serviceUser = "dinodia", scratchRoot = path.join(path.dirname(dataFile), ".updater-preflight"),
-  runAsServiceUser = process.getuid?.() === 0, timeoutMs = 20_000,
+  runAsServiceUser = process.getuid?.() === 0, timeoutMs = 20_000, previousReleasePath = null,
 } = {}) {
   if (!path.isAbsolute(dataFile) || !Number.isSafeInteger(payload?.storeSchemaVersion)
     || !Number.isSafeInteger(payload?.minimumStoreSchemaVersion)) throw new Error("candidate store preflight inputs are invalid");
@@ -199,6 +296,13 @@ function preflightStoreCopy(candidateDir, dataFile, payload, {
     if (result.error || result.status !== 0 || !/^\{"ok":true,"version":\d+\}$/.test(result.stdout || "")) {
       throw new Error("Candidate store-schema compatibility preflight failed");
     }
+    if (previousReleasePath) {
+      // The candidate has now persisted the copy. The predecessor must still read it
+      // and lose nothing, otherwise the first OTA release could not be rolled back
+      // without erasing household data.
+      const back = checkPredecessorLoadsStore({ previousReleasePath, storeFile: copyPath, scratchRoot: path.join(scratch, "predecessor"), serviceUser, runAsServiceUser, timeoutMs });
+      if (back.ok !== true) throw new Error("The predecessor cannot safely read the candidate's Store: rollback would not preserve household data");
+    }
     return JSON.parse(result.stdout);
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
@@ -208,8 +312,10 @@ function preflightStoreCopy(candidateDir, dataFile, payload, {
 function requestMatches(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) return false;
   if (input.operation === "status") return Object.keys(input).length === 1;
-  return input.operation === "apply" && Object.keys(input).length === 2
-    && Object.hasOwn(input, "envelope") && input.envelope && typeof input.envelope === "object"
+  const keys = Object.keys(input).sort().join("\n");
+  if (input.operation !== "apply" || (keys !== "envelope\noperation" && keys !== "authorization\nenvelope\noperation")) return false;
+  if (Object.hasOwn(input, "authorization") && !["current", "stage"].includes(input.authorization)) return false;
+  return Object.hasOwn(input, "envelope") && input.envelope && typeof input.envelope === "object"
     && !Array.isArray(input.envelope) && Object.keys(input.envelope).sort().join("\n") === "payload\nsignature";
 }
 
@@ -237,7 +343,7 @@ function createUpdaterControlServer({ socketPath = SOCKET_PATH, executor, groupI
       if (input.operation === "status") return reply({ ok: true, status: {
         ...executor.status(), trustState: executor.policy.enabled === true ? "ready" : "unprovisioned",
       } });
-      void executor.execute(input.envelope).then(reply, () => reply({ ok: false, code: "UPDATE_FAILED" }));
+      void executor.execute(input.envelope, { authorization: input.authorization === "current" ? "current" : "none" }).then(reply, () => reply({ ok: false, code: "UPDATE_FAILED" }));
     });
     socket.on("error", () => {});
   });
@@ -271,8 +377,19 @@ async function main() {
   const executor = new NativeReleaseExecutor({
     policy, releaseRoot: RELEASE_ROOT, currentLink: CURRENT_LINK, statePath: STATE_PATH, envPath: ENV_PATH, dataFile,
     serviceUser: "dinodia",
-    preflight: (candidateDir, payload) => preflightCandidate(candidateDir, payload),
-    storePreflight: (candidateDir, payload) => preflightStoreCopy(candidateDir, dataFile, payload, { serviceUser: "dinodia" }),
+    preflight: (candidateDir, payload, context = {}) => preflightCandidate(candidateDir, payload, { previousReleasePath: context.previousReleasePath }),
+    storePreflight: (candidateDir, payload, context = {}) => preflightStoreCopy(candidateDir, dataFile, payload, { serviceUser: "dinodia", previousReleasePath: context.previousReleasePath }),
+    rollbackStoreCheck: async ({ previousReleasePath, dataFile: liveStore }) => checkPredecessorLoadsStore({
+      previousReleasePath, storeFile: liveStore, scratchRoot: path.join(path.dirname(dataFile), ".updater-preflight"), serviceUser: "dinodia",
+    }),
+    hubSerial: () => {
+      try { return String(JSON.parse(fs.readFileSync(path.join(IDENTITY_PATH, "identity.json"), "utf8")).serial || "") || null; } catch { return null; }
+    },
+    stabilityCheck: async () => {
+      const out = fixedCommand("/bin/systemctl", ["show", "dinodia-os.service", "-p", "ActiveState", "-p", "SubState", "-p", "NRestarts"]);
+      const values = Object.fromEntries(out.split("\n").filter(Boolean).map((line) => line.split(/=(.*)/s).slice(0, 2)));
+      return { ok: values.ActiveState === "active" && values.SubState === "running", restarts: Number(values.NRestarts || 0) };
+    },
     stopService: async () => fixedCommand("/bin/systemctl", ["stop", "dinodia-os.service"]),
     startService: async () => fixedCommand("/bin/systemctl", ["start", "dinodia-os.service"]),
     healthCheck: async (expectedBuildId) => {
@@ -322,4 +439,4 @@ async function main() {
 
 if (require.main === module) main().catch(() => { process.stderr.write("Dinodia updater service failed closed\n"); process.exitCode = 1; });
 
-module.exports = { loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, requestMatches, createUpdaterControlServer, disabledPolicy, MAX_REQUEST_BYTES };
+module.exports = { loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, checkPredecessorLoadsStore, hostScopeDigest, HOST_SCOPE_PATHS, requestMatches, createUpdaterControlServer, disabledPolicy, MAX_REQUEST_BYTES };
