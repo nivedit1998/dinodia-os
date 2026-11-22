@@ -320,6 +320,7 @@ class NativeReleaseExecutor {
     serviceUser = "dinodia",
     fetchImpl = globalThis.fetch,
     now = () => Date.now(),
+    monotonicNow = () => Number(process.hrtime.bigint() / 1000000n),
     limits = {},
     preflight,
     storePreflight,
@@ -351,6 +352,7 @@ class NativeReleaseExecutor {
     this.serviceUser = serviceUser;
     this.fetchImpl = fetchImpl;
     this.now = now;
+    this.monotonicNow = monotonicNow;
     this.limits = { ...DEFAULT_LIMITS, ...limits };
     this.preflight = preflight;
     this.storePreflight = storePreflight;
@@ -776,7 +778,8 @@ class NativeReleaseExecutor {
         ? activationDecision({ now: this.now(), activation: payload.activation, hubSerial: this.hubSerial(), attemptId, expiresAt: Date.parse(payload.expiresAt) })
         : { allowed: true, reason: "open", retryAt: null };
       // An offer obtained before download cannot authorize the later switch.
-      const live = this.authorizeOffline || (alreadyStaged && Number.isSafeInteger(authorization) && authorization > this.now() && authorization <= now + 20_000);
+      const leaseClock = this.monotonicNow();
+      const live = this.authorizeOffline || (alreadyStaged && Number.isSafeInteger(authorization) && authorization > leaseClock && authorization <= leaseClock + 20_000);
       if (!decision.allowed || !live) {
         const reason = !decision.allowed ? decision.reason : "awaiting_current_authorization";
         this.#saveState({ phase: "staged", staged: { ...this.state.staged, reason, retryAt: decision.retryAt ? new Date(decision.retryAt).toISOString() : null },
@@ -838,7 +841,13 @@ class NativeReleaseExecutor {
     let serviceStopped = false;
     const { staged, highWatermarkSequence, burnedReleaseIds } = this.state;
     const checkDeadline = () => {
-      if (!this.authorizeOffline && this.now() >= authorization) {
+      const now = this.now();
+      const windowOpen = !payload.activation || activationDecision({
+        now, activation: payload.activation, hubSerial: this.hubSerial(), attemptId,
+        expiresAt: Date.parse(payload.expiresAt),
+      }).allowed;
+      if ((!this.authorizeOffline && this.monotonicNow() >= authorization)
+        || now >= Date.parse(payload.expiresAt) || !windowOpen) {
         throw Object.assign(new Error("Activation approval expired before switching"), { code: "ACTIVATION_LEASE_EXPIRED" });
       }
     };

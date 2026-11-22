@@ -502,7 +502,7 @@ class PlatformPairing {
    * cheap. Authorization ("current") is granted only for offers delivered in THIS
    * authenticated exchange and only when Platform marked them `activate`.
    */
-  relayUpdateOffer(offer, updaterStatus = null, pollStartedAt = this.clock()) {
+  relayUpdateOffer(offer, updaterStatus = null, pollStartedAt = Number(process.hrtime.bigint() / 1000000n)) {
     try {
       if (offer === undefined || offer === null || !this.applyUpdateOffer) return false;
       if (typeof offer !== "object" || Array.isArray(offer)
@@ -750,7 +750,7 @@ class PlatformPairing {
       heartbeatIdentity = nativeIdentity;
       if (!nativeIdentity) throw new Error("A factory-enrolled hub identity is required for Platform synchronisation");
       payload.hubRuntime = this.runtimeWithCloudflareStatus(payload.hubRuntime, nativeIdentity.generation);
-      const offerPollStartedAt = this.clock();
+      const offerPollStartedAt = Number(process.hrtime.bigint() / 1000000n);
       const result = await this.requestWithHubIdentity("/api/hub-agent/token-state", payload);
       const reportedHubInstallId = result.hubInstallId == null ? "" : String(result.hubInstallId);
       const hubInstallId = reportedHubInstallId || String(platform.hubInstallId || "");

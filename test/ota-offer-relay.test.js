@@ -31,7 +31,7 @@ test("a missing, null or malformed offer is ignored and can never break the hear
 
 test("activate offers carry live authorization, stage offers do not, and repeats are deduplicated", async () => {
   const { service, calls, clock } = relay();
-  assert.equal(service.relayUpdateOffer(offer()), true);
+  assert.equal(service.relayUpdateOffer(offer(), null, 1_000_000), true);
   await settle();
   assert.equal(calls[0].authorization, 1_020_000);
   assert.equal(service.relayUpdateOffer(offer()), false, "same offer within a minute is not re-sent");

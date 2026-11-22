@@ -113,7 +113,7 @@ function fixture(t, { unhealthy = [], rollbackCompatible = true, restartsDuringP
   let candidateWriteDone = new Set();
   const config = { unhealthy: new Set(unhealthy), rollbackCompatible, restartsDuringProbation: new Set(restartsDuringProbation), restarts: 0 };
   const build = ({ authorizeOffline = true } = {}) => new NativeReleaseExecutor({
-    policy, releaseRoot, currentLink, statePath, envPath, dataFile, now: () => clock.now, hubSerial: () => hubSerial, onPersist,
+    policy, releaseRoot, currentLink, statePath, envPath, dataFile, now: () => clock.now, monotonicNow: () => clock.monotonic ?? clock.now, hubSerial: () => hubSerial, onPersist,
     limits: { healthAttempts: 1, healthDelayMs: 0, probationChecks: 2, probationDelayMs: 0, archiveBytes: 4 * 1024 * 1024, expandedBytes: 8 * 1024 * 1024, ...limits },
     fetchImpl: origin.fetch,
     authorizeOffline,
@@ -436,7 +436,7 @@ test("fleet activation must be delivered again after staging", async (t) => {
   const clock = { now: fixedNow };
   let expireAtSwitch = true;
   const f = fixture(t, { clock, onPersist: (phase) => {
-    if (phase === "activating" && expireAtSwitch) clock.now += 20_000;
+    if (phase === "activating" && expireAtSwitch) { clock.monotonic = fixedNow + 20_000; clock.now -= 1_000; }
   } });
   const strict = f.build({ authorizeOffline: false });
   const id = releaseId(2);
@@ -452,7 +452,7 @@ test("fleet activation must be delivered again after staging", async (t) => {
   assert.equal(f.activeBuild(), f.oldId);
   assert.equal(f.calls.start, 1, "the existing release is restarted");
   expireAtSwitch = false;
-  const activated = await strict.execute(envelope, { authorization: f.clock.now + 20_000 });
+  const activated = await strict.execute(envelope, { authorization: f.clock.monotonic + 20_000 });
   assert.equal(activated.ok, true, JSON.stringify(activated));
   assert.equal(f.activeBuild(), id);
   assert.equal(f.origin.requests.length, 1);
