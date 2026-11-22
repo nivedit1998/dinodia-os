@@ -7,7 +7,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { spawnSync } = require("node:child_process");
-const { main, ledgerRead } = require("../scripts/ota-release");
+const { main, ledgerRead, checkPackagedDependencies } = require("../scripts/ota-release");
 const { extractSafeUstarGzipFile } = require("../src/updater/executor");
 
 const COMMIT = "c".repeat(40);
@@ -178,4 +178,21 @@ test("the CLI runs as a process and fails closed with a clear message", (t) => {
   const result = spawnSync(process.execPath, [path.join(__dirname, "..", "scripts", "ota-release.js"), "nonsense"], { encoding: "utf8" });
   assert.equal(result.status, 2);
   assert.match(result.stderr, /usage: ota-release.js/);
+});
+
+test("packaged dependencies are re-checked against the lockfile inside the artifact (missing, wrong version, extra)", async (t) => {
+  const dir = tmp(t);
+  const source = path.join(dir, "s"); sourceTree(source);
+  const out = path.join(dir, "o");
+  await run(["prepare", "--source", source, "--out", out, "--version", "2.1.0", "--sequence", "1", "--source-commit", COMMIT, "--allow-dirty", "--execute"]);
+  const extracted = path.join(dir, "x");
+  await extractSafeUstarGzipFile(path.join(out, "artifact.tar.gz"), extracted);
+  const good = checkPackagedDependencies(extracted);
+  assert.equal(good.problems.length, 0); assert.equal(good.packages, 2);
+  fs.writeFileSync(path.join(extracted, "node_modules/dep/package.json"), JSON.stringify({ version: "0.0.1" }));
+  assert.match(checkPackagedDependencies(extracted).problems[0], /packaged 0\.0\.1 but the lockfile pins 1\.0\.0/);
+  fs.rmSync(path.join(extracted, "node_modules/@s"), { recursive: true });
+  fs.mkdirSync(path.join(extracted, "node_modules/surprise")); fs.writeFileSync(path.join(extracted, "node_modules/surprise/package.json"), JSON.stringify({ version: "1.0.0" }));
+  const problems = checkPackagedDependencies(extracted).problems.join("|");
+  assert.match(problems, /MISSING/); assert.match(problems, /surprise: packaged but not a locked production dependency/);
 });

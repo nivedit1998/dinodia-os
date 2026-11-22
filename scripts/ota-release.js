@@ -339,6 +339,28 @@ function sign(options) {
   return { manifestPath: path.join(outDir, `manifest.${attemptId}.json`), manifestDigest, approvalSummary };
 }
 
+/** Independent re-check of a built artifact's dependency tree against the lockfile inside it. */
+function checkPackagedDependencies(extractedDir) {
+  const lock = readJson(path.join(extractedDir, "package-lock.json"));
+  const expected = new Map();
+  for (const [key, meta] of Object.entries(lock.packages || {})) if (key.startsWith("node_modules/") && meta.dev !== true) expected.set(key, meta.version);
+  const found = new Map();
+  const walk = (dir, rel) => {
+    for (const name of fs.readdirSync(dir).sort()) {
+      const abs = path.join(dir, name); const here = `${rel}/${name}`;
+      if (name === "node_modules" || (name.startsWith("@") && fs.statSync(abs).isDirectory() && !fs.existsSync(path.join(abs, "package.json")))) { walk(abs, here); continue; }
+      if (rel.endsWith("node_modules") || rel.split("/").at(-1).startsWith("@")) {
+        if (fs.existsSync(path.join(abs, "package.json"))) { found.set(here, readJson(path.join(abs, "package.json")).version); const nested = path.join(abs, "node_modules"); if (fs.existsSync(nested)) walk(nested, `${here}/node_modules`); }
+      }
+    }
+  };
+  walk(path.join(extractedDir, "node_modules"), "node_modules");
+  const problems = [];
+  for (const [key, version] of expected) if (found.get(key) !== version) problems.push(`${key}: packaged ${found.get(key) ?? "MISSING"} but the lockfile pins ${version}`);
+  for (const key of found.keys()) if (!expected.has(key)) problems.push(`${key}: packaged but not a locked production dependency`);
+  return { packages: expected.size, problems };
+}
+
 async function verify(options) {
   const manifest = readJson(need(options, "manifest"));
   const artifactPath = need(options, "artifact");
@@ -357,6 +379,7 @@ async function verify(options) {
   const bytes = fs.readFileSync(artifactPath);
   if (!verifyArtifactDigest(bytes, manifest.payload.artifactSha256) || bytes.length !== manifest.payload.artifactSize) fail("artifact bytes do not match the signed digest and size");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dinodia-ota-verify-"));
+  let verifiedDependencies = 0;
   try {
     const extracted = path.join(tmp, "x");
     await extractSafeUstarGzipFile(artifactPath, extracted);
@@ -364,9 +387,12 @@ async function verify(options) {
     if (rebuilt !== manifest.payload.releaseId) fail("the artifact's source fingerprint does not match the signed release identity");
     const pkg = readJson(path.join(extracted, "package.json"));
     if (pkg.version !== manifest.payload.releaseVersion) fail("package.json version does not match the signed release version");
+    const dependencies = checkPackagedDependencies(extracted);
+    if (dependencies.problems.length) fail(`packaged dependencies do not match the lockfile:\n  ${dependencies.problems.slice(0, 10).join("\n  ")}`);
+    verifiedDependencies = dependencies.packages;
     if (options["predecessor-source"] && hostScopeDigest(extracted) !== hostScopeDigest(path.resolve(options["predecessor-source"]))) fail("host-scope files differ from the predecessor: not OTA-eligible");
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
-  const result = { ok: true, manifestDigest: verified.manifestDigest, artifactSha256: manifest.payload.artifactSha256, releaseId: manifest.payload.releaseId, sequence: manifest.payload.sequence, hubs: manifest.payload.targetHubSerials };
+  const result = { ok: true, manifestDigest: verified.manifestDigest, artifactSha256: manifest.payload.artifactSha256, releaseId: manifest.payload.releaseId, sequence: manifest.payload.sequence, hubs: manifest.payload.targetHubSerials, packagedDependenciesVerified: verifiedDependencies };
   if (options.ledger) ledgerAppend(path.resolve(options.ledger), { event: "VERIFIED", releaseId: result.releaseId, attemptId: manifest.payload.attemptId, manifestDigest: result.manifestDigest, artifactSha256: result.artifactSha256 });
   return result;
 }
@@ -456,4 +482,4 @@ if (require.main === module) {
     (error) => { process.stderr.write(`ota-release stopped safely: ${error.message}\n`); process.exitCode = error instanceof ToolError ? 2 : 1; });
 }
 
-module.exports = { main, parseArgs, buildArtifact, ledgerRead, ledgerAppend, productionModulePaths, TEST_KEY_PREFIX };
+module.exports = { main, parseArgs, checkPackagedDependencies, buildArtifact, ledgerRead, ledgerAppend, productionModulePaths, TEST_KEY_PREFIX };
