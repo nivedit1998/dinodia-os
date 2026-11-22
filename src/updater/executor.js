@@ -375,7 +375,9 @@ class NativeReleaseExecutor {
   // ---- durable state -------------------------------------------------------
 
   #seedActiveReleaseFromCurrentBuild() {
-    if (this.state.activeRelease?.releaseVersion) return;
+    // Manual installations change the active link without using the OTA state
+    // machine. During recovery the link can temporarily point at a candidate.
+    if (IN_FLIGHT.includes(this.state.phase) || this.state.manualRecovery) return;
     try {
       const target = this.#activeTarget();
       if (!target) return;
@@ -383,6 +385,8 @@ class NativeReleaseExecutor {
       if (build.mode !== "native-v2" || !safeComponent(build.buildId)
         || build.buildId !== path.basename(target.resolved)
         || typeof build.packageVersion !== "string") return;
+      if (this.state.activeRelease?.releaseId === build.buildId
+        && this.state.activeRelease.releaseVersion === build.packageVersion) return;
       this.state = { ...this.state, activeRelease: {
         releaseId: build.buildId,
         releaseVersion: build.packageVersion,

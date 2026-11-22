@@ -420,6 +420,19 @@ test("without a live authorization from the current sync, nothing activates", as
   assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
 });
 
+test("updater reports the installed build after a manual install without resetting the replay floor", (t) => {
+  const f = fixture(t);
+  fs.mkdirSync(path.dirname(f.statePath), { recursive: true });
+  fs.writeFileSync(f.statePath, JSON.stringify({
+    version: 1, phase: "idle", usedAttemptIds: [], highWatermarkSequence: 7,
+    activeRelease: { releaseId: releaseId(99), releaseVersion: "3.9.0", manifestDigest: null },
+  }));
+  const status = f.build().status();
+  assert.equal(status.activeReleaseId, f.oldId);
+  assert.equal(status.activeReleaseVersion, "4.0.0");
+  assert.equal(status.sequenceFloor, 7);
+});
+
 test("OTA rejects a legacy directory before touching the running installation", async (t) => {
   const f = fixture(t);
   fs.unlinkSync(f.currentLink);
