@@ -79,9 +79,11 @@ const unverifiedFlag = cleanModules ? [] : ["--allow-unverified-modules"];
       "--source-commit", commit, "--allow-dirty", ...unverifiedFlag, "--predecessor-min", "2.0.0", "--predecessor-max", predMax, "--execute"]);
     const entry = { version: release.version, sequence: release.sequence, releaseId: prepared.record.releaseId, artifactSha256: prepared.record.artifactSha256, artifactSize: prepared.record.artifactSize, predMax };
     if (release.sequence > 0) {
-      const signed = await main(["sign", "--release-record", path.join(dir, "release-record.json"), "--hub", HUB, "--key-id", keys.keyId, "--signer", `file:${privateKey}`,
+      const signArgs = ["sign", "--release-record", path.join(dir, "release-record.json"), "--hub", HUB, "--key-id", keys.keyId, "--signer", `file:${privateKey}`,
         "--public-key", keys.publicKey, "--artifact-base-url", BASE_URL, "--attempt-id", `attempt-e2e-${release.name}`, "--predecessor-min", "2.0.0", "--predecessor-max", predMax,
-        "--window", "none", "--expires-in-hours", "24", "--out", dir, "--execute"]);
+        "--window", "none", "--expires-in-hours", "24", "--out", dir];
+      const dry = await main(signArgs);
+      const signed = await main([...signArgs, "--execute", "--confirm-manifest-digest", dry.approvalSummary.manifestDigest]);
       entry.manifest = path.relative(out, signed.manifestPath);
       await main(["verify", "--manifest", signed.manifestPath, "--artifact", path.join(dir, "artifact.tar.gz"), "--public-key", keys.publicKey, "--hub-serial", HUB, "--allowed-host", "releases.example.invalid",
         "--predecessor-version", "2.0.0", "--ledger", path.join(out, "ledger")]);
