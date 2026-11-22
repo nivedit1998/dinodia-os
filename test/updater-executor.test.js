@@ -112,11 +112,11 @@ function fixture(t, { unhealthy = [], rollbackCompatible = true, restartsDuringP
   const writes = []; // household writes made while a candidate was live
   let candidateWriteDone = new Set();
   const config = { unhealthy: new Set(unhealthy), rollbackCompatible, restartsDuringProbation: new Set(restartsDuringProbation), restarts: 0 };
-  const build = () => new NativeReleaseExecutor({
+  const build = ({ authorizeOffline = true } = {}) => new NativeReleaseExecutor({
     policy, releaseRoot, currentLink, statePath, envPath, dataFile, now: () => clock.now, hubSerial: () => hubSerial, onPersist,
     limits: { healthAttempts: 1, healthDelayMs: 0, probationChecks: 2, probationDelayMs: 0, archiveBytes: 4 * 1024 * 1024, expandedBytes: 8 * 1024 * 1024, ...limits },
     fetchImpl: origin.fetch,
-    authorizeOffline: true,
+    authorizeOffline,
     preflight: async (candidateDir, payload) => {
       assert.equal(fs.readFileSync(path.join(candidateDir, "marker"), "utf8"), payload.releaseId);
       assert.equal(fs.readFileSync(path.join(candidateDir, ".env"), "utf8"), "DISPOSABLE_TEST_ONLY=value\n");
@@ -418,6 +418,23 @@ test("without a live authorization from the current sync, nothing activates", as
   assert.equal(result.deferred, true);
   assert.equal(result.reason, "awaiting_current_authorization");
   assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
+});
+
+test("fleet activation must be delivered again after staging", async (t) => {
+  const f = fixture(t);
+  const strict = f.build({ authorizeOffline: false });
+  const id = releaseId(2);
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
+  const result = await strict.execute(envelope, { authorization: "current" });
+  assert.equal(result.deferred, true);
+  assert.equal(result.reason, "awaiting_current_authorization");
+  assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
+  assert.equal((await strict.execute(envelope)).deferred, true, "a paused offer must stay staged");
+  assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
+  const activated = await strict.execute(envelope, { authorization: "current" });
+  assert.equal(activated.ok, true, JSON.stringify(activated));
+  assert.equal(f.activeBuild(), id);
+  assert.equal(f.origin.requests.length, 1);
 });
 
 test("one installer at a time: concurrent offers and a live manual installer both lose to the first", async (t) => {

@@ -2495,7 +2495,7 @@ function nativeDeviceView(principal, device) {
         return nativeContractError(res, 400, "VALIDATION_FAILED", "The signed update request is invalid");
       }
       let result;
-      try { result = await requestUpdaterControl({ operation: "apply", envelope: body.envelope, authorization: "current" }, updaterSocketPath); }
+      try { result = await requestUpdaterControl({ operation: "apply", envelope: body.envelope, authorization: "stage" }, updaterSocketPath); }
       catch { return nativeContractError(res, 503, "HUB_UNAVAILABLE", "The isolated updater is unavailable", true); }
       if (result?.ok === true && result.status) return json(res, 200, { schemaVersion: "dinodia.v1", ok: true, status: result.status });
       if (result?.code === "UPDATER_DISABLED") return nativeContractError(res, 503, "FEATURE_NOT_ENABLED", "Approved release-signing trust has not been provisioned");

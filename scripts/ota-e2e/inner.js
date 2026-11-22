@@ -40,7 +40,13 @@ function socketCall(request, { timeoutMs = 4000 } = {}) {
   });
 }
 const status = async () => (await socketCall({ operation: "status" })).status;
-const apply = (envelope, authorization = "current") => socketCall({ operation: "apply", envelope, authorization });
+const apply = async (envelope, authorization = "current") => {
+  const result = await socketCall({ operation: "apply", envelope, authorization });
+  if (authorization === "current" && result?.deferred && result.reason === "awaiting_current_authorization") {
+    return socketCall({ operation: "apply", envelope, authorization });
+  }
+  return result;
+};
 
 async function health() {
   try { const r = await fetch("http://127.0.0.1:8123/api/health", { signal: AbortSignal.timeout(1500) }); const b = await r.json(); return b.ok === true ? b : null; } catch { return null; }

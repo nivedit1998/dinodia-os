@@ -747,7 +747,9 @@ class NativeReleaseExecutor {
       attempt = { attemptId: retries ? `${attemptId}-r${retries}` : attemptId, baseAttemptId: attemptId, retries, releaseId: payload.releaseId, phase: "downloading", updatedAt: new Date(now).toISOString() };
 
       const staged = this.state.staged;
-      if (staged && staged.attemptId === attemptId && staged.manifestDigest === verified.manifestDigest && fs.existsSync(releasePath)) {
+      const alreadyStaged = staged?.attemptId === attemptId
+        && staged.manifestDigest === verified.manifestDigest && fs.existsSync(releasePath);
+      if (alreadyStaged) {
         // Resume a previously staged release: nothing is downloaded or re-extracted.
       } else {
         if (staged) this.#discardStaged();
@@ -776,7 +778,8 @@ class NativeReleaseExecutor {
       const decision = payload.activation
         ? activationDecision({ now: this.now(), activation: payload.activation, hubSerial: this.hubSerial(), attemptId, expiresAt: Date.parse(payload.expiresAt) })
         : { allowed: true, reason: "open", retryAt: null };
-      const live = authorization === "current" || this.authorizeOffline;
+      // An offer obtained before download cannot authorize the later switch.
+      const live = this.authorizeOffline || (authorization === "current" && alreadyStaged);
       if (!decision.allowed || !live) {
         const reason = !decision.allowed ? decision.reason : "awaiting_current_authorization";
         this.#saveState({ phase: "staged", staged: { ...this.state.staged, reason, retryAt: decision.retryAt ? new Date(decision.retryAt).toISOString() : null },
