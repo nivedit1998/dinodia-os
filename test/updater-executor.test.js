@@ -669,3 +669,32 @@ test("disk stays bounded: old releases are pruned after a commit, but never the 
   assert.equal(left.includes(".stage-leftover"), false, "leftover staging removed");
   assert.ok(left.includes("not-a-release"), "unknown directories are never touched");
 });
+
+test("D29 window 01:00–04:00 Europe/London: a staged release activates only inside the window on both sides of each DST change", async (t) => {
+  const window = { timeZone: "Europe/London", startMinute: 60, endMinute: 240 };
+  const scenarios = [
+    // BST ends 2026-10-25 01:00Z (clocks 02:00 BST -> 01:00 GMT).
+    { name: "autumn", released: "2026-10-24T00:00:00Z", expires: "2026-10-27T00:00:00Z", steps: [["2026-10-24T20:00:00Z", false], ["2026-10-24T23:59:00Z", false], ["2026-10-25T00:30:00Z", true]] },
+    // BST starts 2027-03-28 01:00Z (clocks 01:00 GMT -> 02:00 BST): 00:30Z is 00:30 GMT = outside; 01:30Z is 02:30 BST = inside.
+    { name: "spring", released: "2027-03-27T00:00:00Z", expires: "2027-03-30T00:00:00Z", steps: [["2027-03-27T20:00:00Z", false], ["2027-03-28T00:30:00Z", false], ["2027-03-28T01:30:00Z", true]] },
+    // Ordinary winter and summer days.
+    { name: "winter", released: "2026-12-01T00:00:00Z", expires: "2026-12-05T00:00:00Z", steps: [["2026-12-01T12:00:00Z", false], ["2026-12-02T04:30:00Z", false], ["2026-12-03T02:00:00Z", true]] },
+    { name: "summer", released: "2027-07-01T00:00:00Z", expires: "2027-07-05T00:00:00Z", steps: [["2027-07-01T12:00:00Z", false], ["2027-07-02T03:30:00Z", false], ["2027-07-03T00:30:00Z", true]] },
+  ];
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async (inner) => {
+      const clock = { now: Date.parse(scenario.steps[0][0]) };
+      const f = fixture(inner, { clock });
+      f.executor.policy.maxManifestLifetimeMs = 7 * 24 * 3600_000;
+      const id = releaseId(2);
+      const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1, releasedAt: scenario.released, expiresAt: scenario.expires, activation: { notBefore: scenario.released, jitterSeconds: 0, window } });
+      for (const [at, shouldActivate] of scenario.steps) {
+        clock.now = Date.parse(at);
+        const result = await f.executor.execute(envelope);
+        if (shouldActivate) { assert.equal(result.ok, true, `${at}: ${JSON.stringify(result)}`); assert.equal(f.activeBuild(), id, `${at} activates inside the window`); }
+        else { assert.equal(result.deferred, true, `${at} is outside the window`); assert.equal(f.activeBuild(), f.oldId); assert.equal(f.calls.stop, 0); }
+      }
+      assert.equal(f.origin.requests.length, 1, "downloaded once, staged, then activated");
+    });
+  }
+});
