@@ -32,6 +32,7 @@ const INCLUDE_ROOTS = ["src", "public", "scripts", "docker", "systemd", "docs"];
 const INCLUDE_FILES = ["Dockerfile", "docker-compose.yml", "package.json", "package-lock.json", ".env.example", "requirements-hive.in", "requirements-hive.lock", "THIRD_PARTY_NOTICES.md"];
 const LEDGER_NAME = "ledger.jsonl";
 const TEST_KEY_PREFIX = "TEST-";
+const DEFAULT_WINDOW = "Europe/London@01:00-04:00";
 
 class ToolError extends Error {}
 const fail = (message) => { throw new ToolError(message); };
@@ -292,7 +293,8 @@ function sign(options) {
   const publicKey = loadPublicKey(need(options, "public-key"));
   const hours = Number(options["expires-in-hours"] || 24);
   if (!(hours > 0 && hours <= 72)) fail("--expires-in-hours must be between 0 and 72");
-  const windowSpec = options.window || "none";
+  if (hubs.length !== 1) fail("the pilot targets exactly one Hub: pass --hub once (D29)");
+  const windowSpec = options.window || DEFAULT_WINDOW;
   const window = windowSpec === "none" ? null : (() => {
     const match = /^([A-Za-z_]+(?:\/[A-Za-z_+-]+)*)@(\d{2}):(\d{2})-(\d{2}):(\d{2})$/.exec(windowSpec);
     if (!match) fail("--window must look like Europe/London@01:00-04:00 or none");
@@ -324,10 +326,17 @@ function sign(options) {
   if (!crypto.verify(null, canonical, publicKey, Buffer.from(signature, "base64url"))) fail("the produced signature does not verify against the stated public key");
   const manifest = { payload, signature };
   const manifestDigest = sha256(canonical);
-  if (!options.execute) return { dryRun: true, manifestDigest, payload };
+  // What the approver must see before anything is written: exact Hub, release and window.
+  const approvalSummary = {
+    targetHub: hubs[0], releaseId: payload.releaseId, releaseVersion: payload.releaseVersion, sequence: payload.sequence, sourceCommit: payload.sourceCommit,
+    artifactSha256: payload.artifactSha256, artifactSize: payload.artifactSize, installWindow: window ? `${windowSpec}` : "ANY TIME (no window)",
+    notBefore: payload.activation.notBefore, offerValidUntil: payload.expiresAt, validityHours: hours, signingKeyId: keyId, manifestDigest,
+  };
+  if (!options.execute) return { dryRun: true, approvalSummary, payload, next: "re-run with --execute --confirm-manifest-digest <manifestDigest above> after reviewing approvalSummary" };
+  if (options["confirm-manifest-digest"] !== manifestDigest) fail("--confirm-manifest-digest must equal the manifestDigest shown by the dry run (a manifest is signed only after its exact Hub, release and window were shown)");
   writeNew(path.join(outDir, `manifest.${attemptId}.json`), `${JSON.stringify(manifest, null, 2)}\n`);
   ledgerAppend(outDir, { event: "SIGNED", releaseId: record.releaseId, attemptId, manifestDigest, signingKeyId: keyId, targetHubSerials: hubs, testKey: keyId.startsWith(TEST_KEY_PREFIX) });
-  return { manifestPath: path.join(outDir, `manifest.${attemptId}.json`), manifestDigest };
+  return { manifestPath: path.join(outDir, `manifest.${attemptId}.json`), manifestDigest, approvalSummary };
 }
 
 async function verify(options) {
@@ -362,11 +371,37 @@ async function verify(options) {
   return result;
 }
 
+async function publishR2(options, manifest, bytes, digest) {
+  const target = need(options, "target");
+  const live = options.env === "production";
+  if (live && process.env.OTA_PRODUCTION_PUBLISH_APPROVED !== manifest.payload.artifactSha256) fail("live publication needs the owner's explicit approval for THIS digest: set OTA_PRODUCTION_PUBLISH_APPROVED=<artifactSha256> only after gate 3 is approved");
+  const loopback = options.env === "disposable-s3";
+  const urlPath = new URL(manifest.payload.artifactUrl).pathname;
+  if (!urlPath.endsWith(`/${digest}.tar.gz`)) fail("the signed artifact URL is not digest-addressed");
+  const manifestBytes = Buffer.from(`${JSON.stringify(manifest, null, 2)}\n`);
+  const plan = { blob: `blobs/${digest}.tar.gz`, record: `manifests/${manifest.payload.releaseId}.${manifest.payload.attemptId}.json` };
+  if (!options.execute) return { dryRun: true, ...plan, target: target.replace(/@.*/, "@<endpoint>") };
+  const s3 = require("./ota-s3");
+  const common = { target, credentials: s3.credentialsFromEnv(), allowInsecureLoopback: loopback };
+  const blob = await s3.putImmutable({ ...common, key: plan.blob, bytes, contentType: "application/gzip" });
+  const record = await s3.putImmutable({ ...common, key: plan.record, bytes: manifestBytes, contentType: "application/json" });
+  if (options.ledger) ledgerAppend(path.resolve(options.ledger), { event: "PUBLISHED", releaseId: manifest.payload.releaseId, attemptId: manifest.payload.attemptId, artifactSha256: digest, target: options.env });
+  return { published: true, blob, record, blobKey: plan.blob, recordKey: plan.record };
+}
+
 function publish(options) {
   const env = need(options, "env");
-  if (env !== "disposable") fail("Production publication is gated: this candidate only publishes to a disposable target until independent review, the signer/hosting decision and an owner approval record exist");
+  if (!["disposable", "disposable-s3", "production"].includes(env)) fail("--env must be disposable, disposable-s3 or production");
   const target = need(options, "target");
-  if (!target.startsWith("dir:")) fail("only dir:PATH disposable targets exist in this candidate");
+  if (target.startsWith("r2:")) {
+    const manifest = readJson(need(options, "manifest"));
+    const bytes = fs.readFileSync(need(options, "artifact"));
+    const digest = sha256(bytes);
+    if (digest !== manifest.payload.artifactSha256) fail("artifact digest differs from the signed manifest: approval and artifact must bind to the same digest");
+    return publishR2(options, manifest, bytes, digest);
+  }
+  if (env !== "disposable") fail("Production publication is gated: only an r2: target with explicit per-digest owner approval can publish live");
+  if (!target.startsWith("dir:")) fail("unsupported target");
   const root = path.resolve(target.slice(4));
   const manifestFile = need(options, "manifest");
   const manifest = readJson(manifestFile);

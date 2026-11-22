@@ -32,6 +32,11 @@ function sourceTree(dir, { version = "2.1.0", extra = {} } = {}) {
 }
 
 async function run(args) { return main(args); }
+// Mirrors the owner flow: dry run shows the approval summary, then execute confirms that exact digest.
+async function signNow(c, extra = []) {
+  const dry = await run(signArgs(c, extra));
+  return run(signArgs(c, [...extra, "--execute", "--confirm-manifest-digest", dry.approvalSummary.manifestDigest]));
+}
 
 async function toolchain(t, { version = "2.1.0", sequence = "1" } = {}) {
   const dir = tmp(t);
@@ -45,7 +50,7 @@ async function toolchain(t, { version = "2.1.0", sequence = "1" } = {}) {
 function signArgs(c, extra = []) {
   return ["sign", "--release-record", path.join(c.out, "release-record.json"), "--hub", "PI-TEST-1", "--key-id", c.keys.keyId, "--signer", `file:${c.privateKey}`,
     "--public-key", c.keys.publicKey, "--artifact-base-url", "https://releases.example.invalid/blobs", "--attempt-id", "attempt-0001", "--predecessor-min", "2.0.0", "--predecessor-max", "2.0.99",
-    "--window", "Europe/London@01:00-04:00", "--out", c.out, ...extra];
+    "--out", c.out, ...extra];
 }
 
 test("prepare is a dry run by default and builds byte-identical artifacts from identical source", async (t) => {
@@ -91,7 +96,15 @@ test("sign verifies its own signature; verify independently catches tampering, w
   const c = await toolchain(t);
   const dry = await run(signArgs(c));
   assert.equal(dry.dryRun, true);
-  const signed = await run(signArgs(c, ["--execute"]));
+  assert.equal(dry.approvalSummary.targetHub, "PI-TEST-1");
+  assert.equal(dry.approvalSummary.installWindow, "Europe/London@01:00-04:00", "default window");
+  assert.equal(dry.payload.activation.window.timeZone, "Europe/London");
+  assert.equal(dry.approvalSummary.validityHours, 24, "default validity");
+  await assert.rejects(() => run(signArgs(c, ["--execute"])), /confirm-manifest-digest/);
+  await assert.rejects(() => run(signArgs(c, ["--execute", "--confirm-manifest-digest", "0".repeat(64)])), /must equal the manifestDigest/);
+  await assert.rejects(() => run(signArgs(c, ["--hub", "PI-TEST-2"])), /exactly one Hub/);
+  await assert.rejects(() => run(signArgs(c, ["--expires-in-hours", "73"])), /between 0 and 72/);
+  const signed = await signNow(c);
   const base = ["verify", "--manifest", signed.manifestPath, "--artifact", path.join(c.out, "artifact.tar.gz"), "--public-key", c.keys.publicKey, "--hub-serial", "PI-TEST-1", "--allowed-host", "releases.example.invalid"];
   const ok = await run(base);
   assert.equal(ok.ok, true);
@@ -129,7 +142,7 @@ test("an external signer (hardware/off-device) signs canonical bytes and its ans
 
 test("publish uploads first, verifies read-back, is idempotent, never replaces bytes, and refuses production", async (t) => {
   const c = await toolchain(t);
-  const signed = await run(signArgs(c, ["--execute"]));
+  const signed = await signNow(c);
   const target = path.join(c.dir, "origin");
   const args = ["publish", "--env", "disposable", "--target", `dir:${target}`, "--manifest", signed.manifestPath, "--artifact", path.join(c.out, "artifact.tar.gz"), "--ledger", c.out];
   const dry = await run(args);
@@ -149,7 +162,7 @@ test("publish uploads first, verifies read-back, is idempotent, never replaces b
 
 test("the ledger is append-only and hash-chained: edits and deletions are detected", async (t) => {
   const c = await toolchain(t);
-  await run(signArgs(c, ["--execute"]));
+  await signNow(c);
   const status = await run(["status", "--ledger", c.out]);
   assert.equal(status.ledgerIntact, true);
   assert.ok(status.entries >= 2);
