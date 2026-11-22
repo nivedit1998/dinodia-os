@@ -141,7 +141,23 @@ else
 fi
 mkdir "$STAGE_DIR"
 
+# One installer at a time: the signed OTA updater takes this same lock (mkdir is atomic in bash and
+# Node), so a manual install and an OTA install can never switch the active release concurrently.
+INSTALL_LOCK="/var/lib/dinodia-os-updater/install.lock.d"
+acquire_install_lock() {
+  install -d -o root -g root -m 0700 "$(dirname "$INSTALL_LOCK")"
+  if ! mkdir "$INSTALL_LOCK" 2>/dev/null; then
+    local owner
+    owner="$(cat "$INSTALL_LOCK/owner" 2>/dev/null || true)"
+    if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then die "another installer (pid $owner) holds the update lock; wait for it to finish"; fi
+    rm -rf -- "$INSTALL_LOCK"
+    mkdir "$INSTALL_LOCK" 2>/dev/null || die "could not take the update lock"
+  fi
+  echo "$$" >"$INSTALL_LOCK/owner"
+}
+
 cleanup_failed_install() {
+  rm -rf -- "$INSTALL_LOCK" 2>/dev/null || true
   if [[ "$COMPLETED" -eq 1 ]]; then
     rm -rf -- "$STAGE_DIR" 2>/dev/null || true
     return
@@ -219,6 +235,7 @@ cleanup_failed_install() {
   [[ -z "$AVAHI_CONFIG_ATOMIC_TMP" ]] || rm -f -- "$AVAHI_CONFIG_ATOMIC_TMP"
   rm -rf -- "$STAGE_DIR" 2>/dev/null || true
 }
+acquire_install_lock
 trap cleanup_failed_install EXIT
 
 cp -a "${candidate_files[@]/#/$APP_SOURCE/}" "$STAGE_DIR/"

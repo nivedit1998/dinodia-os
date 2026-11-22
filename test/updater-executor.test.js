@@ -526,6 +526,45 @@ test("runtime sealing preserves the private environment mode and rejects links e
 
 // ---- exhaustive interruption matrix ------------------------------------------------------------
 
+// Platform (hubSyncIngestion) rejects an update.status whose phase moves backwards within one attempt id,
+// or that leaves a terminal phase. A rejected event would wedge the Hub's sync stream, so the executor
+// must never produce one. This mirrors that exact rule over every durable state write.
+const PLATFORM_RANK = { idle: 0, downloading: 1, verifying: 2, staged: 3, maintenance: 4, activating: 5, health_check: 6, active: 7, failed: 7, rolled_back: 7 };
+function platformMonotone(log) {
+  const last = new Map();
+  for (const { id, phase } of log) {
+    if (id === null) continue;
+    const prior = last.get(id);
+    if (prior !== undefined) {
+      assert.ok(PLATFORM_RANK[phase] >= PLATFORM_RANK[prior], `attempt ${id} moved backwards ${prior} -> ${phase}`);
+      if (["active", "failed", "rolled_back"].includes(prior)) assert.equal(phase, prior, `attempt ${id} left terminal ${prior} -> ${phase}`);
+    }
+    last.set(id, phase);
+  }
+}
+const statusTap = (log) => (_phase, state) => {
+  const external = { probation: "health_check", rolling_back: "health_check", manual_recovery: "failed" }[state.phase] || state.phase;
+  log.push({ id: state.lastAttempt?.attemptId ?? null, phase: external });
+};
+
+test("status events never regress within an attempt id: a resumed transfer is reported under a derived id", async (t) => {
+  const log = [];
+  const f = fixture(t, { onPersist: statusTap(log) });
+  const id = releaseId(2);
+  const big = f.artifactFor(id, [{ name: "payload.bin", data: crypto.randomBytes(200 * 1024) }]);
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", big, { sequence: 1 });
+  f.origin.interruptAfter = 64 * 1024;
+  const first = await f.executor.execute(envelope);
+  assert.equal(first.status.lastAttempt.attemptId, "attempt-00000001");
+  f.origin.interruptAfter = null;
+  const second = await f.executor.execute(envelope);
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.equal(second.status.lastAttempt.attemptId, "attempt-00000001-r1");
+  platformMonotone(log);
+  assert.ok(new Set(log.map((entry) => entry.id)).size >= 2);
+  assert.equal(f.state().usedAttemptIds.some((entry) => entry.attemptId === "attempt-00000001"), true, "replay protection still uses the signed base id");
+});
+
 function assertSafeAfterRestart(f, label) {
   const state = f.state();
   const link = fs.realpathSync(f.currentLink);
@@ -557,7 +596,9 @@ test("power loss after every durable state write: restart recovers to a verified
   for (let crashAt = 1; crashAt <= persists; crashAt += 1) {
     await t.test(`crash immediately after durable write #${crashAt}`, async (inner) => {
       let seen = 0;
-      const f = fixture(inner, { onPersist: (phase) => { seen += 1; if (seen === crashAt) throw Object.assign(new Error(`power loss after ${phase}`), { simulatedPowerLoss: true }); } });
+      const log = [];
+      const tap = statusTap(log);
+      const f = fixture(inner, { onPersist: (phase, state) => { tap(phase, state); seen += 1; if (seen === crashAt) throw Object.assign(new Error(`power loss after ${phase}`), { simulatedPowerLoss: true }); } });
       const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
       await assert.rejects(() => f.executor.execute(envelope), /power loss/);
       const reboot = f.build();
@@ -565,6 +606,7 @@ test("power loss after every durable state write: restart recovers to a verified
       assert.equal(recovered.ok, true, `recovery must succeed (#${crashAt})`);
       const { state } = assertSafeAfterRestart(f, `#${crashAt}`);
       if (state.phase === "active") assert.equal(state.highWatermarkSequence, 1);
+      platformMonotone(log);
       // Whatever happened, a fresh authorised newer release can always proceed afterwards.
       const next = releaseId(3);
       const forward = await f.build().execute(f.envelope(next, "4.2.0", `attempt-0000f${String(crashAt).padStart(3, "0")}`, f.artifactFor(next), { sequence: 2, minimumPredecessorVersion: "4.0.0", maximumPredecessorVersion: "4.1.0" }));
@@ -600,4 +642,30 @@ test("status always reports a phase from the existing Hub/Platform contract", as
   assert.ok(VALID_STATUS_PHASES.has(result.status.lastAttempt.phase));
   assert.match(result.status.lastAttempt.result, /^[a-z_]+$/);
   assert.equal(JSON.stringify(result.status).includes("http"), false, "no URL or path leaks into status");
+});
+
+test("disk stays bounded: old releases are pruned after a commit, but never the active, previous, staged or recovery trees", async (t) => {
+  const f = fixture(t);
+  const sealed = (id, age) => {
+    const dir = path.join(f.releaseRoot, id);
+    fs.mkdirSync(path.join(dir, "src"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "BUILD.json"), JSON.stringify({ buildId: id, packageVersion: "1.0.0", mode: "native-v2" }));
+    fs.writeFileSync(path.join(dir, "src", "x.js"), "1");
+    sealReleaseForRuntime(dir);
+    fs.utimesSync(dir, new Date(Date.now() - age * 1000), new Date(Date.now() - age * 1000));
+    return dir;
+  };
+  const old = [releaseId(90), releaseId(91), releaseId(92), releaseId(93)];
+  old.forEach((id, i) => sealed(id, (old.length - i) * 1000)); // 93 is the newest of the old ones
+  fs.mkdirSync(path.join(f.releaseRoot, ".stage-leftover"), { recursive: true });
+  fs.mkdirSync(path.join(f.releaseRoot, "not-a-release"), { recursive: true });
+  const id = releaseId(2);
+  assert.equal((await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }))).ok, true);
+  const left = fs.readdirSync(f.releaseRoot).sort();
+  assert.ok(left.includes(id), "active kept");
+  assert.ok(left.includes(f.oldId), "predecessor kept");
+  assert.ok(left.includes(releaseId(93)), "the newest extra recovery point is kept");
+  for (const gone of [releaseId(90), releaseId(91), releaseId(92)]) assert.equal(left.includes(gone), false, `${gone} pruned`);
+  assert.equal(left.includes(".stage-leftover"), false, "leftover staging removed");
+  assert.ok(left.includes("not-a-release"), "unknown directories are never touched");
 });

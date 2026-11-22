@@ -22,6 +22,9 @@ const DEFAULT_LIMITS = Object.freeze({
   clockSkewMs: 5 * 60_000,
   guardedBackups: 2,
   burnedReleases: 32,
+  // Disk is bounded: besides the active release, its predecessor and anything staged, keep this
+  // many of the most recent other releases as extra known-good recovery points.
+  extraRetainedReleases: 1,
 });
 
 // Internal phases are richer than the contract the Hub/Platform validate. The
@@ -667,6 +670,26 @@ class NativeReleaseExecutor {
     return { ok: true, blocked: false };
   }
 
+  /** Remove old immutable releases. Never touches the active, previous, staged, candidate or legacy trees. */
+  #pruneReleases() {
+    try {
+      const protectedIds = new Set([this.state.activeRelease?.releaseId, this.state.previousBuildId, this.state.candidateBuildId, this.state.staged?.releaseId].filter(Boolean));
+      const active = this.#activeTarget();
+      if (active) protectedIds.add(path.basename(active.resolved));
+      const candidates = fs.readdirSync(this.releaseRoot).filter((name) => /^native-v2-[a-f0-9]{24}$/.test(name) && !protectedIds.has(name))
+        .map((name) => ({ name, at: fs.lstatSync(path.join(this.releaseRoot, name)).mtimeMs }))
+        .sort((a, b) => b.at - a.at);
+      for (const stale of candidates.slice(this.limits.extraRetainedReleases)) {
+        const target = path.join(this.releaseRoot, stale.name);
+        const info = fs.lstatSync(target);
+        if (!info.isDirectory() || info.isSymbolicLink() || fs.realpathSync(target) !== target) continue;
+        this.#unseal(target);
+        fs.rmSync(target, { recursive: true, force: true });
+      }
+      for (const name of fs.readdirSync(this.releaseRoot)) if (name.startsWith(".stage-")) fs.rmSync(path.join(this.releaseRoot, name), { recursive: true, force: true });
+    } catch { /* pruning is best-effort housekeeping and must never affect an install */ }
+  }
+
   #burnRelease(releaseId) {
     const burned = [...(this.state.burnedReleaseIds || []).filter((id) => id !== releaseId), releaseId].slice(-this.limits.burnedReleases);
     return burned;
@@ -716,7 +739,12 @@ class NativeReleaseExecutor {
       if (!previous) throw Object.assign(new Error("No current release exists to recover"), { code: "PREVIOUS_RELEASE_UNAVAILABLE" });
       releaseLock = this.#acquireLock();
       releasePath = path.join(this.releaseRoot, payload.releaseId);
-      attempt = { attemptId, releaseId: payload.releaseId, phase: "downloading", updatedAt: new Date(now).toISOString() };
+      // Platform rejects an attempt whose reported phase moves backwards or leaves a terminal
+      // phase. A retried transfer is therefore reported under a fresh, derived attempt id
+      // ("<id>-r1"), while replay protection keeps using the signed base attempt id.
+      const prior = this.state.lastAttempt;
+      const retries = prior && prior.baseAttemptId === attemptId ? Number(prior.retries || 0) + (prior.phase === "failed" ? 1 : 0) : 0;
+      attempt = { attemptId: retries ? `${attemptId}-r${retries}` : attemptId, baseAttemptId: attemptId, retries, releaseId: payload.releaseId, phase: "downloading", updatedAt: new Date(now).toISOString() };
 
       const staged = this.state.staged;
       if (staged && staged.attemptId === attemptId && staged.manifestDigest === verified.manifestDigest && fs.existsSync(releasePath)) {
@@ -767,7 +795,7 @@ class NativeReleaseExecutor {
         // same signed offer could never finish after an interruption.
         const used = resumable ? existing : [...existing.filter((entry) => (typeof entry === "string" ? entry : entry.attemptId) !== attemptId), { attemptId, expiresAt: payload.expiresAt }];
         this.#saveState({ phase: "failed", usedAttemptIds: used, staged: null,
-          lastAttempt: { attemptId, releaseId: payload.releaseId, phase: "failed", result: error.code || "failed", updatedAt: new Date(this.now()).toISOString() } });
+          lastAttempt: { attemptId: attempt?.attemptId ?? attemptId, baseAttemptId: attemptId, retries: attempt?.retries ?? 0, releaseId: payload.releaseId, phase: "failed", result: error.code || "failed", updatedAt: new Date(this.now()).toISOString() } });
       }
       return { ok: false, code: error.code || "UPDATE_FAILED", status: this.status() };
     } finally {
@@ -848,6 +876,7 @@ class NativeReleaseExecutor {
       this.#saveState({ phase: "active", activeRelease, usedAttemptIds: replayLedger, previousTarget: previous, previousBuildId, manualRecovery: false,
         lastAttempt: this.#attempt(attempt, "active", { result: "activated" }) });
       this.#retireOldBackups([storeBackup.target].filter(Boolean));
+      this.#pruneReleases();
       return { ok: true, idempotent: false, status: this.status() };
     } catch (error) {
       if (error?.simulatedPowerLoss === true) throw error;
@@ -869,7 +898,7 @@ class NativeReleaseExecutor {
       const result = recoveryError ? "recovery_failed" : blocked ? "rollback_blocked_store_incompatible" : switched ? "rolled_back" : error.code || "failed";
       const phase = recoveryError ? "failed" : blocked ? "manual_recovery" : switched ? "rolled_back" : "failed";
       this.#saveState({ phase, usedAttemptIds: used, staged: null,
-        lastAttempt: { attemptId, releaseId: payload.releaseId, phase: EXTERNAL_PHASE[phase], detail: phase, result, updatedAt: new Date(this.now()).toISOString() } });
+        lastAttempt: { attemptId: attempt.attemptId, baseAttemptId: attemptId, retries: attempt.retries || 0, releaseId: payload.releaseId, phase: EXTERNAL_PHASE[phase], detail: phase, result, updatedAt: new Date(this.now()).toISOString() } });
       return { ok: false, code: recoveryError ? "ROLLBACK_FAILED" : blocked ? "ROLLBACK_BLOCKED" : error.code || "UPDATE_FAILED", status: this.status() };
     }
   }

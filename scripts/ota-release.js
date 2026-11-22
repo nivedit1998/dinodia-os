@@ -79,17 +79,30 @@ function safeNameOrForbidden(relative, forbidden) {
 }
 
 /** Production dependency directories exactly as pinned by package-lock.json (no registry access). */
-function productionModulePaths(sourceDir) {
+function productionModulePaths(sourceDir, { verifyInstalled = false, tolerate = false } = {}) {
   const lock = JSON.parse(fs.readFileSync(path.join(sourceDir, "package-lock.json"), "utf8"));
   const paths = [];
+  const mismatches = [];
+  const modules = verifyInstalled ? fs.realpathSync(path.join(sourceDir, "node_modules")) : null;
   for (const [key, meta] of Object.entries(lock.packages || {})) {
     if (!key.startsWith("node_modules/") || meta.dev === true) continue;
     paths.push(key);
+    if (verifyInstalled) {
+      // The tree we ship must be exactly what the reviewed lockfile pins (supply chain): a stale or
+      // hand-edited node_modules would otherwise be signed as if it were the reviewed dependency set.
+      try {
+        const installed = JSON.parse(fs.readFileSync(path.join(modules, key.slice("node_modules/".length), "package.json"), "utf8"));
+        if (installed.version !== meta.version) mismatches.push(`${key}: installed ${installed.version} but the lockfile pins ${meta.version}`);
+      } catch { mismatches.push(`${key}: not installed or unreadable`); }
+    }
   }
-  return paths.sort();
+  if (mismatches.length && !tolerate) fail(`node_modules does not match package-lock.json (run \`npm ci --omit=dev\` in a clean checkout):\n  ${mismatches.slice(0, 10).join("\n  ")}`);
+  paths.sort();
+  paths.mismatches = mismatches;
+  return paths;
 }
 
-function buildArtifact(sourceDir) {
+function buildArtifact(sourceDir, { allowUnverifiedModules = false } = {}) {
   const forbidden = [];
   const entries = [];
   for (const root of INCLUDE_ROOTS) if (fs.existsSync(path.join(sourceDir, root))) collect(sourceDir, root, entries, forbidden);
@@ -99,7 +112,9 @@ function buildArtifact(sourceDir) {
   const realModules = fs.realpathSync(modules);
   entries.push({ name: "node_modules/", type: "5", mode: 0o755 });
   const seen = new Set();
-  for (const modulePath of productionModulePaths(sourceDir)) {
+  const modulePaths = productionModulePaths(sourceDir, { verifyInstalled: true, tolerate: allowUnverifiedModules });
+  const modulesVerified = modulePaths.mismatches.length === 0;
+  for (const modulePath of modulePaths) {
     const rel = modulePath;
     const abs = path.join(realModules, rel.slice("node_modules/".length));
     if (!fs.existsSync(abs)) fail(`locked production dependency is not installed: ${rel}`);
@@ -137,7 +152,7 @@ function buildArtifact(sourceDir) {
   }
   chunks.push(Buffer.alloc(1024, 0));
   const bytes = zlib.gzipSync(Buffer.concat(chunks), { level: 9 });
-  return { bytes, entries: ordered.length, expandedBytes: expanded + 1024 };
+  return { bytes, entries: ordered.length, expandedBytes: expanded + 1024, modulesVerified };
 }
 
 function collectModule(absolute, relative, out, forbidden) {
@@ -163,7 +178,7 @@ function parseArgs(argv) {
     const arg = rest[index];
     if (!arg.startsWith("--")) { options._.push(arg); continue; }
     const key = arg.slice(2);
-    if (["execute", "allow-dirty", "json"].includes(key)) { options[key] = true; continue; }
+    if (["execute", "allow-dirty", "allow-unverified-modules", "json"].includes(key)) { options[key] = true; continue; }
     const value = rest[index + 1];
     if (value === undefined || value.startsWith("--")) fail(`--${key} needs a value`);
     index += 1;
@@ -243,11 +258,11 @@ function prepare(options) {
     if (dirty.stdout.trim()) fail("the source tree has uncommitted changes; build releases only from a clean, committed tree");
   }
   const releaseId = packageSourceFingerprint(source);
-  const { bytes, entries, expandedBytes } = buildArtifact(source);
+  const { bytes, entries, expandedBytes, modulesVerified } = buildArtifact(source, { allowUnverifiedModules: options["allow-unverified-modules"] === true });
   const digest = sha256(bytes);
   const record = {
     schema: "dinodia.ota.release-record.v1", releaseId, releaseVersion: version, sequence, sourceCommit: commit,
-    artifactSha256: digest, artifactSize: bytes.length, entries, expandedBytes,
+    artifactSha256: digest, artifactSize: bytes.length, entries, expandedBytes, modulesVerified,
     storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION, hostScopeDigest: hostScopeDigest(source),
     minimumPredecessorVersion: options["predecessor-min"] || null, maximumPredecessorVersion: options["predecessor-max"] || null,
   };
@@ -270,6 +285,7 @@ function externalSign(command, bytes) {
 function sign(options) {
   const outDir = path.resolve(need(options, "out"));
   const record = readJson(need(options, "release-record"));
+  if (record.modulesVerified !== true && !String(options["key-id"] || "").startsWith(TEST_KEY_PREFIX)) fail("this release was prepared from a node_modules tree that does not match package-lock.json; only TEST keys may sign it");
   const hubs = options.hub || fail("--hub SERIAL is required (explicit allowlist; no wildcard cohorts in the first release)");
   const keyId = need(options, "key-id");
   const signer = need(options, "signer");

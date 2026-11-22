@@ -68,7 +68,7 @@ function git(args, cwd) {
     const dir = path.join(out, "releases", release.name);
     const predMax = previousVersion ? (() => { const [maj, min] = release.version.split("."); return `${maj}.${Number(min) - 1}.99`; })() : "1.99.99";
     const prepared = await main(["prepare", "--source", tree, "--out", dir, "--version", release.version, "--sequence", String(Math.max(1, release.sequence)),
-      "--source-commit", commit, "--allow-dirty", "--predecessor-min", "2.0.0", "--predecessor-max", predMax, "--execute"]);
+      "--source-commit", commit, "--allow-dirty", "--allow-unverified-modules", "--predecessor-min", "2.0.0", "--predecessor-max", predMax, "--execute"]);
     const entry = { version: release.version, sequence: release.sequence, releaseId: prepared.record.releaseId, artifactSha256: prepared.record.artifactSha256, artifactSize: prepared.record.artifactSize, predMax };
     if (release.sequence > 0) {
       const signed = await main(["sign", "--release-record", path.join(dir, "release-record.json"), "--hub", HUB, "--key-id", keys.keyId, "--signer", `file:${privateKey}`,

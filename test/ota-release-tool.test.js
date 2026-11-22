@@ -24,8 +24,9 @@ function sourceTree(dir, { version = "2.1.0", extra = {} } = {}) {
   fs.chmodSync(path.join(dir, "scripts/tool.js"), 0o755);
   w("docs/a.md", "doc\n"); w("public/i.html", "<p>\n"); w("systemd/dinodia-os.service", "[Service]\n"); w("docker/Dockerfile.x", "FROM scratch\n");
   w("node_modules/dep/index.js", "module.exports = 'dep';\n");
-  w("node_modules/dep/package.json", "{}\n");
+  w("node_modules/dep/package.json", JSON.stringify({ name: "dep", version: "1.0.0" }));
   w("node_modules/@s/scoped/index.js", "1;\n");
+  w("node_modules/@s/scoped/package.json", JSON.stringify({ name: "@s/scoped", version: "1.0.0" }));
   w("node_modules/devonly/index.js", "dev;\n");
   for (const [rel, data] of Object.entries(extra)) w(rel, data);
 }
@@ -78,6 +79,10 @@ test("prepare refuses version mismatches, dirty or wrong-commit trees, and archi
   await assert.rejects(() => run(["prepare", "--source", withKey, "--out", path.join(dir, "o2"), "--version", "2.1.0", "--sequence", "1", "--source-commit", COMMIT, "--allow-dirty"]), /forbidden material/);
   const withEnv = path.join(dir, "e"); sourceTree(withEnv, { extra: { "src/.env": "SECRET=1" } });
   await assert.rejects(() => run(["prepare", "--source", withEnv, "--out", path.join(dir, "o3"), "--version", "2.1.0", "--sequence", "1", "--source-commit", COMMIT, "--allow-dirty"]), /forbidden material/);
+  const stale = path.join(dir, "st"); sourceTree(stale, { extra: { "node_modules/dep/package.json": JSON.stringify({ name: "dep", version: "0.9.0" }) } });
+  await assert.rejects(() => run(["prepare", "--source", stale, "--out", path.join(dir, "o5"), "--version", "2.1.0", "--sequence", "1", "--source-commit", COMMIT, "--allow-dirty"]), /does not match package-lock\.json/);
+  const tolerated = await run(["prepare", "--source", stale, "--out", path.join(dir, "o6"), "--version", "2.1.0", "--sequence", "1", "--source-commit", COMMIT, "--allow-dirty", "--allow-unverified-modules", "--execute"]);
+  assert.equal(tolerated.record.modulesVerified, false, "an unverified tree is flagged in the signed-off record");
   const noModules = path.join(dir, "n"); sourceTree(noModules); fs.rmSync(path.join(noModules, "node_modules"), { recursive: true });
   await assert.rejects(() => run(["prepare", "--source", noModules, "--out", path.join(dir, "o4"), "--version", "2.1.0", "--sequence", "1", "--source-commit", COMMIT, "--allow-dirty"]), /node_modules is missing/);
 });
