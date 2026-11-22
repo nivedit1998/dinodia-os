@@ -17,40 +17,44 @@ function argsOf(argv) {
   return result;
 }
 
-function createRestartAndVerify({ systemctlPath = "/bin/systemctl", socketPath = SOCKET_PATH } = {}) {
-  return function restartAndVerify() {
+function createRestartAndVerify({ systemctlPath = "/bin/systemctl", socketPath = SOCKET_PATH, attempts = 40, retryDelayMs = 250 } = {}) {
+  // `systemctl restart` of a Type=simple unit returns as soon as the process is forked, before
+  // Node has bound the control socket. Only "socket not there yet" is retried; an explicit
+  // answer (ready or not) is final, so trust is never reported ready without the updater saying so.
+  const probe = () => new Promise((resolve, reject) => {
+    const socket = net.createConnection(socketPath);
+    let response = "";
+    const timer = setTimeout(() => { socket.destroy(); reject(Object.assign(new Error("updater status timeout"), { retryable: true })); }, 5_000);
+    socket.once("connect", () => socket.write('{"operation":"status"}\n'));
+    socket.on("data", (chunk) => {
+      response += chunk.toString("utf8");
+      if (response.length > 4096) { socket.destroy(); clearTimeout(timer); reject(new Error("updater status response too large")); return; }
+      const newline = response.indexOf("\n");
+      if (newline < 0) return;
+      clearTimeout(timer);
+      socket.end();
+      let result;
+      try { result = JSON.parse(response.slice(0, newline)); } catch { reject(new Error("updater status response was invalid")); return; }
+      if (result.ok !== true || result.status?.trustState !== "ready") { reject(new Error("updater status did not confirm ready trust")); return; }
+      resolve({ trustState: result.status.trustState });
+    });
+    socket.once("error", () => { clearTimeout(timer); reject(Object.assign(new Error("updater status socket unavailable"), { retryable: true })); });
+  });
+  return async function restartAndVerify() {
     const command = spawnSync(systemctlPath, ["restart", "dinodia-os-updater.service"], {
       encoding: "utf8", timeout: 15_000, maxBuffer: 1024,
       env: { PATH: "/usr/bin:/bin", LANG: "C" },
     });
     if (command.error || command.status !== 0) throw new Error("fixed updater restart failed");
-    return new Promise((resolve, reject) => {
-      const socket = net.createConnection(socketPath);
-      let response = "";
-      const timer = setTimeout(() => { socket.destroy(); reject(new Error("updater status timeout")); }, 5_000);
-      socket.once("connect", () => socket.write('{"operation":"status"}\n'));
-      socket.on("data", (chunk) => {
-        response += chunk.toString("utf8");
-        if (response.length > 4096) { socket.destroy(); clearTimeout(timer); reject(new Error("updater status response too large")); return; }
-        const newline = response.indexOf("\n");
-        if (newline < 0) return;
-        clearTimeout(timer);
-        socket.end();
-        let result;
-        try {
-          result = JSON.parse(response.slice(0, newline));
-        } catch {
-          reject(new Error("updater status response was invalid"));
-          return;
-        }
-        if (result.ok !== true || result.status?.trustState !== "ready") {
-          reject(new Error("updater status did not confirm ready trust"));
-          return;
-        }
-        resolve({ trustState: result.status.trustState });
-      });
-      socket.once("error", () => { clearTimeout(timer); reject(new Error("updater status socket unavailable")); });
-    });
+    let last;
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      try { return await probe(); } catch (error) {
+        last = error;
+        if (!error.retryable) throw error;
+        await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      }
+    }
+    throw last;
   };
 }
 

@@ -14,7 +14,7 @@ const now = args.includes("--now");
 const service = rest.find((a) => a.endsWith(".service")) || null;
 const pidFile = (svc) => `${RUN}/${svc}.pid`;
 const enabledFile = (svc) => `${RUN}/${svc}.enabled`;
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const alive = (pid) => { try { process.kill(pid, 0); return !/^\d+ \(.*\) Z/.test(fs.readFileSync(`/proc/${pid}/stat`, "utf8")); } catch { return false; } };
 const pidOf = (svc) => { try { const pid = Number(fs.readFileSync(pidFile(svc), "utf8")); return alive(pid) ? pid : null; } catch { return null; } };
 
 function launch(svc) {

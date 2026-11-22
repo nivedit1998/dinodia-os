@@ -227,6 +227,19 @@ test("trust provisioning CLI restarts only the updater and verifies status throu
   assert.deepEqual(JSON.parse(request), { operation: "status" });
 });
 
+test("provisioning waits for a control socket that is bound only after the restart returns, and gives up when it never appears", async (t) => {
+  const root = tempRoot(t);
+  const socketPath = path.join(root, "late.sock");
+  const systemctlPath = path.join(root, "systemctl-test-double");
+  fs.writeFileSync(systemctlPath, `#!${process.execPath}\nprocess.exit(0)\n`, { mode: 0o700 });
+  fs.chmodSync(systemctlPath, 0o700);
+  const server = net.createServer((socket) => { socket.once("data", () => socket.end('{"ok":true,"status":{"trustState":"ready"}}\n')); });
+  setTimeout(() => server.listen(socketPath), 700); // Node needs time to boot after `systemctl restart` returns
+  t.after(() => new Promise((resolve) => server.close(() => resolve())));
+  assert.deepEqual(await createRestartAndVerify({ systemctlPath, socketPath, attempts: 40, retryDelayMs: 50 })(), { trustState: "ready" });
+  await assert.rejects(createRestartAndVerify({ systemctlPath, socketPath: path.join(root, "never.sock"), attempts: 3, retryDelayMs: 10 })(), /socket unavailable/);
+});
+
 test("trust provisioning CLI fails closed unless the status socket reports ready", async (t) => {
   const root = tempRoot(t);
   const socketPath = path.join(root, "updater-control.sock");
