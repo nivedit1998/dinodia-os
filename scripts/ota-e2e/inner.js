@@ -52,24 +52,26 @@ const vmKb = (pid, key) => { try { return Number(new RegExp(`${key}:\\s+(\\d+)`)
 
 /** Sample availability, service downtime and peak RSS while a task runs. */
 async function watched(label, work) {
-  const samples = { unhealthyRuns: [], peakUpdaterKb: 0, peakAppKb: 0 };
+  const samples = { unhealthyRuns: [], peakUpdaterKb: 0, peakAppKb: 0, timeline: [] };
+  let lastPhase = null;
   let unhealthySince = null;
   let running = true;
+  const startedAt = Date.now();
   const loop = (async () => {
     while (running) {
       const ok = await health();
       if (!ok && unhealthySince === null) unhealthySince = Date.now();
       if (ok && unhealthySince !== null) { samples.unhealthyRuns.push(Date.now() - unhealthySince); unhealthySince = null; }
+      try { const st = readState(); const key = `${st.phase}/${st.lastAttempt?.detail || ""}`; if (key !== lastPhase) { lastPhase = key; samples.timeline.push({ phase: key, atMs: Date.now() - startedAt }); } } catch {}
       const up = updaterPid(); const app = appPid();
       if (up) samples.peakUpdaterKb = Math.max(samples.peakUpdaterKb, vmKb(up, "VmHWM"));
       if (app) samples.peakAppKb = Math.max(samples.peakAppKb, vmKb(app, "VmHWM"));
       await sleep(250);
     }
   })();
-  const startedAt = Date.now();
   let result;
   try { result = await work(); } finally { running = false; await loop; }
-  const out = { label, wallMs: Date.now() - startedAt, longestUnavailableMs: Math.max(0, ...samples.unhealthyRuns), peakUpdaterRssMb: +(samples.peakUpdaterKb / 1024).toFixed(1), peakAppRssMb: +(samples.peakAppKb / 1024).toFixed(1) };
+  const out = { label, timeline: samples.timeline, wallMs: Date.now() - startedAt, longestUnavailableMs: Math.max(0, ...samples.unhealthyRuns), peakUpdaterRssMb: +(samples.peakUpdaterKb / 1024).toFixed(1), peakAppRssMb: +(samples.peakAppKb / 1024).toFixed(1) };
   evidence.measurements[label] = out;
   return { result, measured: out };
 }
