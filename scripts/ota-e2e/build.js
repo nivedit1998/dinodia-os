@@ -51,7 +51,12 @@ function git(args, cwd) {
   const commit = git(["rev-parse", "HEAD"], repo);
   const keys = await main(["keygen-test", "--out", path.join(out, "keys"), "--execute"]);
   const privateKey = path.join(out, "keys", `${keys.keyId}.private.pem`);
-  const modules = fs.realpathSync(path.join(repo, "node_modules"));
+  // Release-grade evidence: dependencies come from a clean `npm ci` (scripts/ota-clean-build.sh) and the
+// lockfile check is NOT overridden. OTA_ALLOW_UNVERIFIED=1 exists only for quick local harness runs.
+const cleanModules = process.env.OTA_CLEAN_MODULES;
+if (!cleanModules && process.env.OTA_ALLOW_UNVERIFIED !== "1") throw new Error("set OTA_CLEAN_MODULES to the node_modules of a clean `npm ci --omit=dev` checkout (or OTA_ALLOW_UNVERIFIED=1 for non-evidence runs)");
+const modules = fs.realpathSync(cleanModules || path.join(repo, "node_modules"));
+const unverifiedFlag = cleanModules ? [] : ["--allow-unverified-modules"];
   const index = { hub: HUB, keyId: keys.keyId, publicKey: keys.publicKey, commit, releases: {} };
   let previousVersion = null;
   for (const release of RELEASES) {
@@ -71,7 +76,7 @@ function git(args, cwd) {
     const dir = path.join(out, "releases", release.name);
     const predMax = previousVersion ? (() => { const [maj, min] = release.version.split("."); return `${maj}.${Number(min) - 1}.99`; })() : "1.99.99";
     const prepared = await main(["prepare", "--source", tree, "--out", dir, "--version", release.version, "--sequence", String(Math.max(1, release.sequence)),
-      "--source-commit", commit, "--allow-dirty", "--allow-unverified-modules", "--predecessor-min", "2.0.0", "--predecessor-max", predMax, "--execute"]);
+      "--source-commit", commit, "--allow-dirty", ...unverifiedFlag, "--predecessor-min", "2.0.0", "--predecessor-max", predMax, "--execute"]);
     const entry = { version: release.version, sequence: release.sequence, releaseId: prepared.record.releaseId, artifactSha256: prepared.record.artifactSha256, artifactSize: prepared.record.artifactSize, predMax };
     if (release.sequence > 0) {
       const signed = await main(["sign", "--release-record", path.join(dir, "release-record.json"), "--hub", HUB, "--key-id", keys.keyId, "--signer", `file:${privateKey}`,
