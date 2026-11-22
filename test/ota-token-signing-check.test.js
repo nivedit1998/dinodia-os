@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { run } = require("../scripts/ota-token-signing-test");
+const { run } = require("../scripts/ota-token-signing-check");
 
 // A throw-away software key stands in for the token ONLY to prove the harness; the live test uses the real token.
 test("the token test passes for a signer that yields raw Ed25519 and fails closed for wrong key type, bad signatures and failing signers", (t) => {

@@ -7,7 +7,7 @@
  * stdout = base64url raw Ed25519 signature), then checks the bytes with the Hub's own verifier
  * (src/updater/releaseManifest.js) using the PUBLIC key exported from the token.
  *
- *   node scripts/ota-token-signing-test.js --signer "external:/path/to/sign-with-token.sh" \
+ *   node scripts/ota-token-signing-check.js --signer "external:/path/to/sign-with-token.sh" \
  *        --public-key /path/to/token-public.pem [--out report.json]
  *
  * Pass = the real Hub verifier says ok for the genuine signature AND rejects a one-bit-changed payload.
