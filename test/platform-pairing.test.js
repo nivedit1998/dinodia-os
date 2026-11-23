@@ -1735,3 +1735,47 @@ test("a failure at every cleanup step leaves a resumable durable record; a fresh
     } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
   }
 });
+
+test("a tenant device that cannot be unpaired blocks cleanup until the timeout, then is force-forgotten and reported", async () => {
+  const serial = "DINODIA-HOME-CLEANUP-FORCE-HUB";
+  const hubInstallId = "99999999-9999-4999-8999-999999999999";
+  const fixture = await pairingFixture({ serial, hubInstallId });
+  try {
+    const { store, vault } = fixture;
+    await store.savePlatform({ pendingTenantDeviceRemovals: [{ osDeviceId: "stuck-zigbee", ownerMembershipId: "m1", cloudRevision: 5 }] });
+    let now = Date.parse("2026-11-23T00:00:00Z");
+    const forgotten = [];
+    const acks = [];
+    const pairing = new PlatformPairing({
+      store, vault, apiUrl: "https://platform.test", serial, intervalMs: 60000, logger: { error() {}, warn() {} },
+      clock: () => now, homeCleanupForceForgetAfterMs: 60_000,
+      reconcileTenantDeviceRemoval: async () => false,
+      forceForgetTenantDevice: async (removal) => { forgotten.push(removal.osDeviceId); return true; },
+      fetchImpl: async (url, options) => {
+        const body = JSON.parse(options.body);
+        if (url.endsWith("/token-state")) return { ok: true, async json() { return cleanupTokenState(hubInstallId); } };
+        if (url.endsWith("/v2/sync")) return { ok: true, async json() { return { configurationRefreshOnly: true, streamId: body.streamId,
+          cloudRevision: 6, configurationAppliedRevision: 0, configuration: { revision: 6 } }; } };
+        if (url.endsWith("/home-cleanup/acknowledge")) { acks.push(body); return { ok: true, async json() { return { ok: true, state: "RELEASED" }; } }; }
+        if (url.endsWith("/heartbeat")) return { ok: true, async json() { return { ok: true, online: true }; } };
+        throw new Error(`Unexpected test route: ${url}`);
+      },
+    });
+    pairing.applyConfiguration = async () => {};
+    await pairing.syncNow();
+    assert.equal(acks.length, 0, "blocked: nothing is acknowledged before the timeout");
+    assert.deepEqual(forgotten, []);
+    assert.ok(store.getPlatform().homeCleanup.removalBlockedSince["stuck-zigbee"], "the blocked-since time is durable");
+    now += 30_000; pairing.nextRetryAt = 0;
+    await pairing.syncNow();
+    assert.equal(acks.length, 0, "still inside the timeout");
+    now += 31_000; pairing.nextRetryAt = 0;
+    await pairing.syncNow();
+    assert.deepEqual(forgotten, ["stuck-zigbee"]);
+    assert.equal(acks.length, 1);
+    assert.equal(acks[0].forcedDeviceCount, 1, "the forced forget is reported");
+    assert.equal(store.getPlatform().homeCleanup.phase, "ACKNOWLEDGED");
+    assert.equal(store.getPlatform().pendingTenantDeviceRemovals.length, 0);
+    pairing.stop();
+  } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
+});

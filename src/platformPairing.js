@@ -72,7 +72,7 @@ function upsertShapeKey(event) {
 }
 
 class PlatformPairing {
-  constructor({ store, vault, identityBroker = null, apiUrl = "", serial, nativeApiPort = 8123, intervalMs = 120000, heartbeatIntervalMs = 120000, requestTimeoutMs = 15000, syncRequestTimeoutMs = 70000, runtime, getLanEndpoint = null, getLanTlsIdentity = null, acknowledgeLanTlsIdentity = null, getUpdaterStatus = null, applyUpdateOffer = null, getCloudflareStatus = null, reconcileTenantDeviceRemoval = null, reconcileAuthorizedPropertyInventory = null, getAreaSnapshot, getHeatingUsage, getHeatingUsageResetAck, getElectricUsage, getElectricUsageResetAck, getActivityIncidents, getAlexaCatalog, acceptOfflineAuthorisations, revokeAllOfflineAuthorisations, onSyncResult, onOperatorCredentialStateChange, onBackupRecoveryComplete, logger = console, fetchImpl = fetch, clock = () => Date.now() } = {}) {
+  constructor({ store, vault, identityBroker = null, apiUrl = "", serial, nativeApiPort = 8123, intervalMs = 120000, heartbeatIntervalMs = 120000, requestTimeoutMs = 15000, syncRequestTimeoutMs = 70000, runtime, getLanEndpoint = null, getLanTlsIdentity = null, acknowledgeLanTlsIdentity = null, getUpdaterStatus = null, applyUpdateOffer = null, getCloudflareStatus = null, reconcileTenantDeviceRemoval = null, reconcileAuthorizedPropertyInventory = null, getAreaSnapshot, getHeatingUsage, getHeatingUsageResetAck, getElectricUsage, getElectricUsageResetAck, getActivityIncidents, getAlexaCatalog, acceptOfflineAuthorisations, revokeAllOfflineAuthorisations, forceForgetTenantDevice, homeCleanupForceForgetAfterMs, onSyncResult, onOperatorCredentialStateChange, onBackupRecoveryComplete, logger = console, fetchImpl = fetch, clock = () => Date.now() } = {}) {
     this.store = store;
     this.vault = vault;
     this.identityBroker = identityBroker;
@@ -135,6 +135,11 @@ class PlatformPairing {
     this.onOperatorCredentialStateChange = onOperatorCredentialStateChange || (async () => {});
     this.acceptOfflineAuthorisations = acceptOfflineAuthorisations || (async () => {});
     this.revokeAllOfflineAuthorisations = revokeAllOfflineAuthorisations || (async () => 0);
+    // A tenant device that cannot be physically unpaired must not hold a deregistered Home hostage forever. After this
+    // long the Hub forgets its local record (and blocks a Zigbee device from rejoining); the count is reported.
+    this.forceForgetTenantDevice = forceForgetTenantDevice || null;
+    this.homeCleanupForceForgetAfterMs = Number.isFinite(Number(homeCleanupForceForgetAfterMs)) && Number(homeCleanupForceForgetAfterMs) >= 0
+      ? Number(homeCleanupForceForgetAfterMs) : 48 * 60 * 60 * 1000;
     this.logger = logger;
     this.fetchImpl = fetchImpl;
     this.timer = null;
@@ -700,7 +705,13 @@ class PlatformPairing {
       throw Object.assign(new Error("Platform returned an invalid Home cleanup instruction"), { code: "home_cleanup_invalid" });
     }
     const recordOf = () => this.store.getPlatform().homeCleanup || null;
-    const save = (phase) => this.store.savePlatform({ homeCleanup: { generation, phase, updatedAt: new Date(this.clock()).toISOString() } });
+    const carried = () => {
+      const record = recordOf();
+      return record && Number(record.generation) === generation
+        ? { removalBlockedSince: { ...(record.removalBlockedSince || {}) }, forcedDeviceIds: [...(record.forcedDeviceIds || [])] }
+        : { removalBlockedSince: {}, forcedDeviceIds: [] };
+    };
+    const save = (phase, extra = {}) => this.store.savePlatform({ homeCleanup: { generation, phase, updatedAt: new Date(this.clock()).toISOString(), ...carried(), ...extra } });
     const existing = recordOf();
     if (existing && Number(existing.generation) > generation) {
       throw Object.assign(new Error("Platform asked for an older Home cleanup generation than this Hub already applied"), { code: "home_cleanup_generation_regressed" });
@@ -734,16 +745,30 @@ class PlatformPairing {
       if (pendingTenantRemovals.length && typeof this.reconcileTenantDeviceRemoval !== "function") {
         throw Object.assign(new Error("The current hub cannot yet enforce a tenant-device removal policy"), { code: "tenant_device_removal_unavailable" });
       }
+      let blockedRemoval = null;
       for (const removal of pendingTenantRemovals) {
-        const enforced = await this.reconcileTenantDeviceRemoval(removal);
-        if (enforced !== true) throw Object.assign(new Error("The hub has not confirmed the current tenant-device removal policy"), { code: "tenant_device_removal_pending" });
+        const id = String(removal.osDeviceId);
+        let enforced = false;
+        try { enforced = await this.reconcileTenantDeviceRemoval(removal) === true; } catch { enforced = false; }
+        if (!enforced) {
+          const state = carried();
+          const since = Number.isFinite(Date.parse(state.removalBlockedSince[id])) ? Date.parse(state.removalBlockedSince[id]) : this.clock();
+          await save("STARTED", { removalBlockedSince: { ...state.removalBlockedSince, [id]: new Date(since).toISOString() } });
+          if (this.forceForgetTenantDevice && this.clock() - since >= this.homeCleanupForceForgetAfterMs) {
+            await this.forceForgetTenantDevice(removal);
+            await save("STARTED", { forcedDeviceIds: [...new Set([...state.forcedDeviceIds, id])] });
+            enforced = true;
+          }
+        }
+        if (!enforced) { blockedRemoval = blockedRemoval || removal; continue; }
         await this.store.acknowledgeTenantDeviceRemoval?.(removal.osDeviceId);
       }
+      if (blockedRemoval) throw Object.assign(new Error("The hub has not confirmed the current tenant-device removal policy"), { code: "tenant_device_removal_pending" });
       await this.revokeAllOfflineAuthorisations("home_deregistration");
       await save("PURGED");
     }
     if (current !== "ACKNOWLEDGED") {
-      await this.requestWithHubIdentity("/api/hub-agent/v2/home-cleanup/acknowledge", { cleanupGeneration: generation });
+      await this.requestWithHubIdentity("/api/hub-agent/v2/home-cleanup/acknowledge", { cleanupGeneration: generation, forcedDeviceCount: carried().forcedDeviceIds.length });
       await save("ACKNOWLEDGED");
     }
   }

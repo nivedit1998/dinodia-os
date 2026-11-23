@@ -1191,6 +1191,12 @@ function createHub({ config = {}, store, mqttBridge, matterBridge, hiveBridge, g
     getAlexaCatalog: () => alexaIntegration?.publicCatalog?.() || null,
     acceptOfflineAuthorisations: async (rows) => { for (const row of Array.isArray(rows) ? rows : []) await offlineLanAuthorisations.acceptPlatformEnvelope(row); },
     revokeAllOfflineAuthorisations: (reason) => offlineLanAuthorisations.revokeAll(reason),
+    // Used only by full-Home deregistration cleanup after its timeout: forget the record without waiting for a network leave.
+    forceForgetTenantDevice: async ({ osDeviceId }) => runNativeCommandSerial(async () => {
+      if (!hubStore.getDevice(String(osDeviceId || ''))) return true;
+      const removed = await haModel.removeDevice({ device_id: String(osDeviceId), force: true });
+      return removed === true || !hubStore.getDevice(String(osDeviceId));
+    }),
     onOperatorCredentialStateChange: async () => {
       // A normal scheduled credential rotation must not end an already-issued
       // browser grant. The machine-authenticated durable revalidation path
