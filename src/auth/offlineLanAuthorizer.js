@@ -164,6 +164,16 @@ class OfflineLanAuthorisationStore {
     return true;
   }
 
+  /** Revokes every live offline authorisation (full-Home deregistration). Records stay as revoked tombstones. */
+  async revokeAll(reason = "home_deregistration") {
+    const records = this.records();
+    const next = { ...records };
+    let count = 0;
+    for (const [id, grant] of Object.entries(records)) if (!grant.revokedAt) { next[id] = { ...grant, revokedAt: this.now(), revokeReason: String(reason).slice(0, 128) }; count += 1; }
+    if (count) await this.store.saveSecurity({ offlineAuthorisations: next });
+    return count;
+  }
+
   async revokeDevice(trustedDeviceId, reason = "trusted_device_removed") {
     const records = this.records();
     const next = { ...records };

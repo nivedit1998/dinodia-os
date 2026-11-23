@@ -1190,6 +1190,7 @@ function createHub({ config = {}, store, mqttBridge, matterBridge, hiveBridge, g
     getActivityIncidents: () => ({ schemaVersion: 1, capturedAt: new Date().toISOString(), incidents: activity.store.listPendingIncidentEnvelopes(100).map((entry) => entry.envelope).filter((envelope) => envelope?.severity === "critical" && ["open", "resolved"].includes(envelope?.state)) }),
     getAlexaCatalog: () => alexaIntegration?.publicCatalog?.() || null,
     acceptOfflineAuthorisations: async (rows) => { for (const row of Array.isArray(rows) ? rows : []) await offlineLanAuthorisations.acceptPlatformEnvelope(row); },
+    revokeAllOfflineAuthorisations: (reason) => offlineLanAuthorisations.revokeAll(reason),
     onOperatorCredentialStateChange: async () => {
       // A normal scheduled credential rotation must not end an already-issued
       // browser grant. The machine-authenticated durable revalidation path

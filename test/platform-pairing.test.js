@@ -1571,3 +1571,118 @@ test("permanent hub claim challenge is opaque, short-lived, and hub-signed", asy
   assert.equal(calls[0].body.reference, "dno_home_claim_reference");
   assert.equal(Object.hasOwn(result, "homeId"), false);
 });
+
+function cleanupTokenState(hubInstallId, generation = 3) {
+  return { hubInstallId, homeId: "home-a", latestVersion: 0, publishedVersion: 0, operatorCredentialStates: [], offlineAuthorisations: [],
+    areaBindings: [], policyRevision: 2, installationSyncMode: "FULL_HOME_CLEANUP", syncStreamId: null, syncAcceptedSequence: 0,
+    cloudConfigurationRevision: 6, acknowledgedCloudRevision: 5,
+    homeCleanup: { generation, state: "WAITING_FOR_FULL_HOME_DEREGISTRATION" } };
+}
+
+test("full-Home deregistration cleanup refreshes the empty configuration, revokes offline access and acknowledges the exact generation without syncing events", async () => {
+  const serial = "DINODIA-HOME-CLEANUP-HUB";
+  const hubInstallId = "55555555-5555-4555-8555-555555555555";
+  const fixture = await pairingFixture({ serial, hubInstallId });
+  try {
+    const { store, vault } = fixture;
+    await store.queueSyncEvent("update.status", "updater", { revision: 1, trustState: "unprovisioned" }, { critical: true });
+    const outboxBefore = store.getSyncOutbox();
+    const calls = [];
+    let revokeReason = null;
+    const pairing = new PlatformPairing({
+      store, vault, apiUrl: "https://platform.test", serial, intervalMs: 60000, logger: { error() {}, warn() {} },
+      revokeAllOfflineAuthorisations: async (reason) => { revokeReason = reason; return 1; },
+      fetchImpl: async (url, options) => {
+        const body = JSON.parse(options.body);
+        calls.push({ path: new URL(url).pathname, body: structuredClone(body) });
+        if (url.endsWith("/token-state")) return { ok: true, async json() { return cleanupTokenState(hubInstallId); } };
+        if (url.endsWith("/v2/sync")) return { ok: true, async json() { return { configurationRefreshOnly: true, streamId: body.streamId,
+          cloudRevision: 6, configurationAppliedRevision: 0, configuration: { revision: 6 } }; } };
+        if (url.endsWith("/home-cleanup/acknowledge")) return { ok: true, async json() { return { ok: true, state: "RELEASED" }; } };
+        if (url.endsWith("/heartbeat")) return { ok: true, async json() { return { ok: true, online: true }; } };
+        throw new Error(`Unexpected test route: ${url}`);
+      },
+    });
+    let applied = null;
+    pairing.applyConfiguration = async (configuration) => { applied = configuration; };
+    await pairing.syncNow();
+    const paths = calls.map((call) => call.path);
+    assert.equal(calls.find((call) => call.path.endsWith("/token-state")).body.homeCleanupV1, true, "the Hub declares cleanup support");
+    assert.deepEqual(applied, { revision: 6 });
+    assert.equal(revokeReason, "home_deregistration");
+    const syncCalls = calls.filter((call) => call.path.endsWith("/v2/sync"));
+    assert.equal(syncCalls.length, 1);
+    assert.equal(syncCalls[0].body.configurationRefreshOnly, true);
+    assert.deepEqual(syncCalls[0].body.events, [], "no event ever leaves the Hub during cleanup");
+    const ack = calls.find((call) => call.path.endsWith("/home-cleanup/acknowledge"));
+    assert.equal(ack.body.cleanupGeneration, 3);
+    assert.ok(paths.indexOf(ack.path) > paths.indexOf(syncCalls[0].path), "acknowledgement follows the applied configuration");
+    assert.equal(store.getPlatform().homeCleanup.phase, "ACKNOWLEDGED");
+    assert.equal(store.getPlatform().homeCleanup.generation, 3);
+    assert.deepEqual(store.getSyncOutbox().events, outboxBefore.events, "queued events are neither sent nor discarded");
+    pairing.stop();
+  } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
+});
+
+test("a crash or lost response during cleanup resumes without repeating the purge and acknowledges once", async () => {
+  const serial = "DINODIA-HOME-CLEANUP-RESUME-HUB";
+  const hubInstallId = "66666666-6666-4666-8666-666666666666";
+  const fixture = await pairingFixture({ serial, hubInstallId });
+  try {
+    const { store, vault } = fixture;
+    let ackAttempts = 0;
+    let refreshes = 0;
+    let revokes = 0;
+    const pairing = new PlatformPairing({
+      store, vault, apiUrl: "https://platform.test", serial, intervalMs: 60000, logger: { error() {}, warn() {} },
+      revokeAllOfflineAuthorisations: async () => { revokes += 1; return 0; },
+      fetchImpl: async (url, options) => {
+        const body = JSON.parse(options.body);
+        if (url.endsWith("/token-state")) return { ok: true, async json() { return cleanupTokenState(hubInstallId); } };
+        if (url.endsWith("/v2/sync")) { refreshes += 1; return { ok: true, async json() { return { configurationRefreshOnly: true, streamId: body.streamId,
+          cloudRevision: 6, configurationAppliedRevision: 0, configuration: { revision: 6 } }; } }; }
+        if (url.endsWith("/home-cleanup/acknowledge")) {
+          ackAttempts += 1;
+          if (ackAttempts === 1) throw new Error("connection lost before the acknowledgement response");
+          return { ok: true, async json() { return { ok: true, state: "RELEASED" }; } };
+        }
+        if (url.endsWith("/heartbeat")) return { ok: true, async json() { return { ok: true, online: true }; } };
+        throw new Error(`Unexpected test route: ${url}`);
+      },
+    });
+    pairing.applyConfiguration = async () => {};
+    await pairing.syncNow();
+    assert.equal(store.getPlatform().homeCleanup.phase, "PURGED", "purge is durable even though the acknowledgement failed");
+    pairing.nextRetryAt = 0;
+    await pairing.syncNow();
+    assert.equal(store.getPlatform().homeCleanup.phase, "ACKNOWLEDGED");
+    assert.equal(ackAttempts, 2);
+    assert.equal(refreshes, 1, "the configuration refresh and purge are not repeated");
+    assert.equal(revokes, 1);
+    pairing.stop();
+  } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
+});
+
+test("a Hub that already applied a newer cleanup generation refuses an older instruction", async () => {
+  const serial = "DINODIA-HOME-CLEANUP-REGRESS-HUB";
+  const hubInstallId = "77777777-7777-4777-8777-777777777777";
+  const fixture = await pairingFixture({ serial, hubInstallId });
+  try {
+    const { store, vault } = fixture;
+    await store.savePlatform({ homeCleanup: { generation: 5, phase: "ACKNOWLEDGED", updatedAt: new Date().toISOString() } });
+    let acknowledged = false;
+    const pairing = new PlatformPairing({
+      store, vault, apiUrl: "https://platform.test", serial, intervalMs: 60000, logger: { error() {}, warn() {} },
+      fetchImpl: async (url) => {
+        if (url.endsWith("/token-state")) return { ok: true, async json() { return cleanupTokenState(hubInstallId, 3); } };
+        if (url.endsWith("/home-cleanup/acknowledge")) { acknowledged = true; return { ok: true, async json() { return { ok: true }; } }; }
+        if (url.endsWith("/heartbeat")) return { ok: true, async json() { return { ok: true, online: true }; } };
+        throw new Error(`Unexpected test route: ${url}`);
+      },
+    });
+    await pairing.syncNow();
+    assert.equal(acknowledged, false);
+    assert.equal(store.getSyncOutbox().lastErrorCode, "home_cleanup_generation_regressed");
+    pairing.stop();
+  } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
+});

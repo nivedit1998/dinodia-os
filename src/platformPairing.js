@@ -72,7 +72,7 @@ function upsertShapeKey(event) {
 }
 
 class PlatformPairing {
-  constructor({ store, vault, identityBroker = null, apiUrl = "", serial, nativeApiPort = 8123, intervalMs = 120000, heartbeatIntervalMs = 120000, requestTimeoutMs = 15000, syncRequestTimeoutMs = 70000, runtime, getLanEndpoint = null, getLanTlsIdentity = null, acknowledgeLanTlsIdentity = null, getUpdaterStatus = null, applyUpdateOffer = null, getCloudflareStatus = null, reconcileTenantDeviceRemoval = null, reconcileAuthorizedPropertyInventory = null, getAreaSnapshot, getHeatingUsage, getHeatingUsageResetAck, getElectricUsage, getElectricUsageResetAck, getActivityIncidents, getAlexaCatalog, acceptOfflineAuthorisations, onSyncResult, onOperatorCredentialStateChange, onBackupRecoveryComplete, logger = console, fetchImpl = fetch, clock = () => Date.now() } = {}) {
+  constructor({ store, vault, identityBroker = null, apiUrl = "", serial, nativeApiPort = 8123, intervalMs = 120000, heartbeatIntervalMs = 120000, requestTimeoutMs = 15000, syncRequestTimeoutMs = 70000, runtime, getLanEndpoint = null, getLanTlsIdentity = null, acknowledgeLanTlsIdentity = null, getUpdaterStatus = null, applyUpdateOffer = null, getCloudflareStatus = null, reconcileTenantDeviceRemoval = null, reconcileAuthorizedPropertyInventory = null, getAreaSnapshot, getHeatingUsage, getHeatingUsageResetAck, getElectricUsage, getElectricUsageResetAck, getActivityIncidents, getAlexaCatalog, acceptOfflineAuthorisations, revokeAllOfflineAuthorisations, onSyncResult, onOperatorCredentialStateChange, onBackupRecoveryComplete, logger = console, fetchImpl = fetch, clock = () => Date.now() } = {}) {
     this.store = store;
     this.vault = vault;
     this.identityBroker = identityBroker;
@@ -134,6 +134,7 @@ class PlatformPairing {
     this.onSyncResult = onSyncResult || (() => {});
     this.onOperatorCredentialStateChange = onOperatorCredentialStateChange || (async () => {});
     this.acceptOfflineAuthorisations = acceptOfflineAuthorisations || (async () => {});
+    this.revokeAllOfflineAuthorisations = revokeAllOfflineAuthorisations || (async () => 0);
     this.logger = logger;
     this.fetchImpl = fetchImpl;
     this.timer = null;
@@ -688,6 +689,65 @@ class PlatformPairing {
     });
   }
 
+  /**
+   * Full-Home deregistration cleanup. Crash-safe and idempotent: progress is a durable record
+   * { generation, phase } and every phase can be repeated. The Platform releases the Home only after the final,
+   * signed acknowledgement of this exact generation. Never restores a Store snapshot.
+   */
+  async runHomeCleanup({ cleanup, hubInstallId }) {
+    const generation = Number(cleanup?.generation);
+    if (!Number.isSafeInteger(generation) || generation < 1 || cleanup?.state !== "WAITING_FOR_FULL_HOME_DEREGISTRATION") {
+      throw Object.assign(new Error("Platform returned an invalid Home cleanup instruction"), { code: "home_cleanup_invalid" });
+    }
+    const recordOf = () => this.store.getPlatform().homeCleanup || null;
+    const save = (phase) => this.store.savePlatform({ homeCleanup: { generation, phase, updatedAt: new Date(this.clock()).toISOString() } });
+    const existing = recordOf();
+    if (existing && Number(existing.generation) > generation) {
+      throw Object.assign(new Error("Platform asked for an older Home cleanup generation than this Hub already applied"), { code: "home_cleanup_generation_regressed" });
+    }
+    const current = existing && Number(existing.generation) === generation ? existing.phase : "NONE";
+    if (current !== "PURGED" && current !== "ACKNOWLEDGED") {
+      await save("STARTED");
+      const syncState = this.store.getSyncOutbox();
+      const envelope = {
+        schemaVersion: 1,
+        hubInstallationId: hubInstallId,
+        streamId: String(syncState.streamId),
+        fromSequence: Number(syncState.acknowledgedSequence || 0) + 1,
+        toSequence: Number(syncState.acknowledgedSequence || 0),
+        events: [],
+        queueDepth: (syncState.events || []).filter((event) => Number(event.sequence) > Number(syncState.acknowledgedSequence || 0)).length,
+        acknowledgedCloudRevision: Number(syncState.cloudRevision || 0),
+        runtime: this.store.getSyncRuntime?.(this.runtime) || this.runtime,
+        sentAt: new Date(this.clock()).toISOString(),
+        configurationRefreshOnly: true,
+      };
+      const refreshed = await this.requestWithHubIdentity("/api/hub-agent/v2/sync", envelope);
+      if (refreshed?.configurationRefreshOnly !== true || refreshed.streamId !== envelope.streamId
+        || !Number.isSafeInteger(Number(refreshed.cloudRevision)) || Number(refreshed.configuration?.revision) !== Number(refreshed.cloudRevision)
+        || Object.hasOwn(refreshed, "acceptedThroughSequence")) {
+        throw Object.assign(new Error("Platform returned an invalid Home cleanup configuration"), { code: "home_cleanup_configuration_invalid" });
+      }
+      await this.applyConfiguration(refreshed.configuration);
+      await this.store.applySyncConfigurationSnapshot(Number(refreshed.cloudRevision));
+      const pendingTenantRemovals = this.store.listPendingTenantDeviceRemovals?.() || [];
+      if (pendingTenantRemovals.length && typeof this.reconcileTenantDeviceRemoval !== "function") {
+        throw Object.assign(new Error("The current hub cannot yet enforce a tenant-device removal policy"), { code: "tenant_device_removal_unavailable" });
+      }
+      for (const removal of pendingTenantRemovals) {
+        const enforced = await this.reconcileTenantDeviceRemoval(removal);
+        if (enforced !== true) throw Object.assign(new Error("The hub has not confirmed the current tenant-device removal policy"), { code: "tenant_device_removal_pending" });
+        await this.store.acknowledgeTenantDeviceRemoval?.(removal.osDeviceId);
+      }
+      await this.revokeAllOfflineAuthorisations("home_deregistration");
+      await save("PURGED");
+    }
+    if (current !== "ACKNOWLEDGED") {
+      await this.requestWithHubIdentity("/api/hub-agent/v2/home-cleanup/acknowledge", { cleanupGeneration: generation });
+      await save("ACKNOWLEDGED");
+    }
+  }
+
   async syncNow() {
     if (this.stopped) return null;
     if (this.syncing) {
@@ -742,6 +802,8 @@ class PlatformPairing {
         agentSeenVersion: Number(platform.agentSeenVersion || 0),
         hubRuntime: this.runtime,
         operatorCredentialVersion: Number(platform.operatorCredentialVersion || 0),
+        // Declares that this Hub can complete full-Home deregistration cleanup; an older Hub never sends it.
+        homeCleanupV1: true,
       };
       // Heartbeat is sent only after the signed bootstrap policy and complete
       // v2 configuration have been durably applied. On reconnect, the hub
@@ -755,7 +817,7 @@ class PlatformPairing {
       const reportedHubInstallId = result.hubInstallId == null ? "" : String(result.hubInstallId);
       const hubInstallId = reportedHubInstallId || String(platform.hubInstallId || "");
       const installationSyncMode = result.installationSyncMode == null ? "ACTIVE" : String(result.installationSyncMode);
-      if (!["ACTIVE", "INSTALLATION_BOOTSTRAP", "UNAVAILABLE"].includes(installationSyncMode)) {
+      if (!["ACTIVE", "INSTALLATION_BOOTSTRAP", "FULL_HOME_CLEANUP", "UNAVAILABLE"].includes(installationSyncMode)) {
         throw Object.assign(new Error("Platform returned an invalid installation sync mode"), { code: "installation_sync_mode_invalid" });
       }
       if (installationSyncMode === "UNAVAILABLE") {
@@ -856,6 +918,18 @@ class PlatformPairing {
       heartbeatAuthorityConfirmed = Boolean(nativeIdentity);
       await this.onOperatorCredentialStateChange({ previous: previousOperatorCredentialStates, current: operatorCredentialStates, now: Date.now(), hubId: this.serial });
       if (Array.isArray(result.offlineAuthorisations)) await this.acceptOfflineAuthorisations(result.offlineAuthorisations);
+      if (installationSyncMode === "FULL_HOME_CLEANUP") {
+        // The Home was fully deregistered. Only the bounded cleanup runs: no inventory, telemetry or events.
+        await this.runHomeCleanup({ cleanup: result.homeCleanup, hubInstallId });
+        if (nativeIdentity) await this.publishSignedHeartbeat(nativeIdentity);
+        await this.store.savePlatform({ lastError: null });
+        this.lastError = null;
+        this.retryAttempt = 0;
+        this.nextRetryAt = 0;
+        if (this.retryTimer) clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+        return result;
+      }
       const updaterStatus = await this.getUpdaterStatus().catch(() => null);
       if (updaterStatus) await this.store.ensureUpdaterStatusEvent?.(updaterStatus, this.clock());
       this.relayUpdateOffer(result.updateOffer, updaterStatus, offerPollStartedAt);
