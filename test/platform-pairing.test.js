@@ -1619,6 +1619,7 @@ test("full-Home deregistration cleanup refreshes the empty configuration, revoke
     assert.ok(paths.indexOf(ack.path) > paths.indexOf(syncCalls[0].path), "acknowledgement follows the applied configuration");
     assert.equal(store.getPlatform().homeCleanup.phase, "ACKNOWLEDGED");
     assert.equal(store.getPlatform().homeCleanup.generation, 3);
+    assert.equal(store.getPlatform().homeCleanup.historyEventsCompacted, 0, "the erase result survives into the final record");
     assert.deepEqual(store.getSyncOutbox().events, outboxBefore.events, "queued events are neither sent nor discarded");
     pairing.stop();
   } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }

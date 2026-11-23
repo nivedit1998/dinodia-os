@@ -153,6 +153,29 @@ function compactUnregisteredPropertyDeviceEvents(outbox, currentPropertyDeviceId
   return compacted;
 }
 
+const OWNER_HISTORY_EVENT_TYPES = new Set(["usage.bucket", "temperature.sample", "analytics.day", "analytics.state.day", "incident.transition", "automation.outcome"]);
+
+/**
+ * Full-Home deregistration: unsent previous-owner history must never upload for a new owner. Same contiguous-sequence
+ * marker as the other compactions. A batch already prepared (in flight) is signed and may already be accepted, so it is
+ * never rewritten; its history events are only counted so the caller can report them.
+ */
+function compactOwnerHistoryEvents(outbox) {
+  const inFlightSequences = new Set((outbox.inFlight?.events || []).map((event) => Number(event.sequence)));
+  let compacted = 0;
+  let retainedInFlight = 0;
+  for (const event of outbox.events) {
+    if (Number(event.sequence) <= Number(outbox.acknowledgedSequence || 0) || !OWNER_HISTORY_EVENT_TYPES.has(String(event.type))) continue;
+    if (inFlightSequences.has(Number(event.sequence))) { retainedInFlight += 1; continue; }
+    event.type = "sync.compacted";
+    event.aggregateId = "";
+    event.payload = { supersededBy: outbox.nextSequence };
+    event.critical = false;
+    compacted += 1;
+  }
+  return { compacted, retainedInFlight };
+}
+
 function enqueueSyncEventInState(state, type, aggregateId, payload, options = {}) {
   const outbox = state.syncOutbox = normalizeSyncOutbox(state.syncOutbox);
   const critical = options.critical === true || CRITICAL_TYPES.has(type);
@@ -240,6 +263,7 @@ function nextSyncBatch(outboxValue, options = {}) {
 }
 
 module.exports = {
+  compactOwnerHistoryEvents,
   SYNC_BATCH_MAX_BYTES,
   SYNC_BATCH_MAX_EVENTS,
   SYNC_OUTBOX_MAX_AGE_MS,

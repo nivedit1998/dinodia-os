@@ -17,7 +17,7 @@ const { NATIVE_AUTOMATION_STORE_VERSION, LIMITS } = require("./automations/const
 const { migrateLegacyAutomations } = require("./automations/legacyAdapter");
 const { getSurfaces } = require("./capabilities/devicePresentation");
 const { observationTiming, serializeDevice } = require("./contracts/dinodiaV1");
-const { SYNC_BATCH_MAX_EVENTS, compactUnregisteredPropertyDeviceEvents, enqueueSyncEventInState, initialSyncOutbox, nextSyncBatch, normalizeSyncOutbox } = require("./sync/syncOutbox");
+const { SYNC_BATCH_MAX_EVENTS, compactOwnerHistoryEvents, compactUnregisteredPropertyDeviceEvents, enqueueSyncEventInState, initialSyncOutbox, nextSyncBatch, normalizeSyncOutbox } = require("./sync/syncOutbox");
 const { validateCloudConfiguration, projectCloudDevicePolicies } = require("./sync/cloudConfiguration");
 const { activityFor, advanceUsage, capUsageAtLastAlive, endUsageAssignment, endUsageDeviceAvailability, initialUsageState, observeUsage, usageClockTrusted } = require("./sync/usageBuckets");
 const dailyAnalytics = require('./sync/dailyAnalytics');
@@ -26,7 +26,7 @@ const { assertNoRestorePendingSync, ensureInitializedMarkerSync, hasInitializedM
 
 const STORE_MUTATION_CONTEXT = new AsyncLocalStorage();
 const SERIALIZED_STORE_MUTATIONS = Object.freeze([
-  "commit", "mutateAtomically", "persist", "fenceAreaDeletion", "progressAreaDeletion", "assignLogicalDevices", "activateLogicalDevicePolicies", "suppressLogicalDevice", "purgePrivateLogicalDevice", "acknowledgeTenantDeviceRemoval", "upsertDevice", "migrateDeviceIdentity",
+  "commit", "mutateAtomically", "persist", "fenceAreaDeletion", "progressAreaDeletion", "assignLogicalDevices", "activateLogicalDevicePolicies", "suppressLogicalDevice", "purgePrivateLogicalDevice", "acknowledgeTenantDeviceRemoval", "eraseOwnerHistoryForHomeCleanup", "upsertDevice", "migrateDeviceIdentity",
   "updateDeviceState", "deleteDevice", "deleteDevicesByProtocol", "saveArea", "ensureAreaByName", "removeArea", "deleteArea",
   "saveLabel", "deleteLabel", "saveZigbee", "clearZigbee", "markZigbeeAdapterRemoved", "saveThread", "clearThread",
   "updateDevice", "completeDeviceSetup", "clearDeviceSetup", "rebuildPresentation", "updateMatterCoverCommandList", "updateEntity", "removeEntity",
@@ -1669,6 +1669,38 @@ class Store {
       }
       return { revision: Number(platformPatch.cloudRevision), activeAutomationCount: incoming.size };
     }));
+  }
+
+  /**
+   * Full-Home deregistration (Hub side). Erases the previous owner's local history and queued uploads so none of it can
+   * reach the next owner: activity log, incident uploads, local usage totals, closed usage/daily/state-analytics days, automation
+   * history, and unsent history events (compacted in place so the sync sequence stays contiguous). Keeps the structural
+   * stream (devices, areas, catalogs, update status), live usage-source accounting, retention config and every cursor.
+   */
+  async eraseOwnerHistoryForHomeCleanup() {
+    return this.mutateAtomically((state) => {
+      const heating = state.heatingUsage && typeof state.heatingUsage === "object" ? state.heatingUsage : {};
+      state.heatingUsage = { ...heating, entities: {}, totals: {}, intervals: [] };
+      const electric = state.electricUsage && typeof state.electricUsage === "object" ? state.electricUsage : {};
+      state.electricUsage = { ...electric, schemaVersion: 1, entities: {}, pending: [] };
+      if (state.activity && typeof state.activity === "object") { state.activity.records = []; state.activity.activeIncidents = {}; }
+      state.incidentOutbox = normalizeIncidentOutbox();
+      state.events = [];
+      state.automationExecutions = [];
+      state.automationIdempotency = {};
+      state.automationOccurrences = {};
+      const usage = state.syncUsage = initialUsageState(state.syncUsage);
+      usage.buckets = {};
+      usage.queuedRevisions = {};
+      usage.temperatureQueuedKeys = [];
+      if (usage.dailyAnalytics) {
+        usage.dailyAnalytics.days = {}; usage.dailyAnalytics.temperatures = {};
+        usage.dailyAnalytics.queuedRevisions = {}; usage.dailyAnalytics.queuedSequences = {};
+      }
+      if (usage.stateAnalytics) { usage.stateAnalytics.days = {}; usage.stateAnalytics.queued = {}; }
+      const outbox = state.syncOutbox = normalizeSyncOutbox(state.syncOutbox);
+      return compactOwnerHistoryEvents(outbox);
+    });
   }
 
   listPendingTenantDeviceRemovals() {

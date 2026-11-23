@@ -708,7 +708,8 @@ class PlatformPairing {
     const carried = () => {
       const record = recordOf();
       return record && Number(record.generation) === generation
-        ? { removalBlockedSince: { ...(record.removalBlockedSince || {}) }, forcedDeviceIds: [...(record.forcedDeviceIds || [])] }
+        ? { removalBlockedSince: { ...(record.removalBlockedSince || {}) }, forcedDeviceIds: [...(record.forcedDeviceIds || [])],
+          ...(record.historyEventsCompacted !== undefined ? { historyEventsCompacted: record.historyEventsCompacted, inFlightHistoryRetained: record.inFlightHistoryRetained || 0 } : {}) }
         : { removalBlockedSince: {}, forcedDeviceIds: [] };
     };
     const save = (phase, extra = {}) => this.store.savePlatform({ homeCleanup: { generation, phase, updatedAt: new Date(this.clock()).toISOString(), ...carried(), ...extra } });
@@ -766,7 +767,8 @@ class PlatformPairing {
       }
       if (blockedRemoval) throw Object.assign(new Error("The hub has not confirmed the current tenant-device removal policy"), { code: "tenant_device_removal_pending" });
       await this.revokeAllOfflineAuthorisations("home_deregistration");
-      await save("PURGED");
+      const erased = await this.store.eraseOwnerHistoryForHomeCleanup?.() || { compacted: 0, retainedInFlight: 0 };
+      await save("PURGED", { historyEventsCompacted: erased.compacted, inFlightHistoryRetained: erased.retainedInFlight });
     }
     if (current !== "ACKNOWLEDGED") {
       await this.requestWithHubIdentity("/api/hub-agent/v2/home-cleanup/acknowledge", { cleanupGeneration: generation, forcedDeviceCount: carried().forcedDeviceIds.length });
