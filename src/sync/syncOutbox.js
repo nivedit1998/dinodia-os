@@ -160,6 +160,10 @@ const OWNER_HISTORY_EVENT_TYPES = new Set(["usage.bucket", "temperature.sample",
  * marker as the other compactions. A batch already prepared (in flight) is signed and may already be accepted, so it is
  * never rewritten; its history events are only counted so the caller can report them.
  */
+function ownerHistoryEventCount(events) {
+  return (events || []).filter((event) => OWNER_HISTORY_EVENT_TYPES.has(String(event?.type))).length;
+}
+
 function compactOwnerHistoryEvents(outbox) {
   const inFlightSequences = new Set((outbox.inFlight?.events || []).map((event) => Number(event.sequence)));
   let compacted = 0;
@@ -264,6 +268,7 @@ function nextSyncBatch(outboxValue, options = {}) {
 
 module.exports = {
   compactOwnerHistoryEvents,
+  ownerHistoryEventCount,
   SYNC_BATCH_MAX_BYTES,
   SYNC_BATCH_MAX_EVENTS,
   SYNC_OUTBOX_MAX_AGE_MS,

@@ -67,3 +67,43 @@ test("a batch already prepared for upload is never rewritten; its history is onl
   assert.deepEqual(after.inFlight.events.map((event) => event.type), batch.events.map((event) => event.type), "the signed in-flight range is untouched");
   assert.equal(after.inFlight.events[0].type, "usage.bucket");
 });
+
+async function storeWithPreparedHistory(t) {
+  const store = await freshStore(t);
+  await store.queueSyncEvent("usage.bucket", "bucket-1", { onSeconds: 10 });
+  await store.queueSyncEvent("temperature.sample", "sample-1", { value: 20 });
+  const batch = await store.prepareSyncBatch("hub-1", { kind: "dinodia_os", version: "test", capabilities: {} });
+  await store.eraseOwnerHistoryForHomeCleanup();
+  return { store, batch };
+}
+
+test("a prepared batch the Platform provably never accepted is dropped and its history compacted", async (t) => {
+  const { store } = await storeWithPreparedHistory(t);
+  const streamId = store.getSyncOutbox().streamId;
+  const outcome = await store.resolveInFlightOwnerHistory({ serverAcceptedSequence: 0, serverStreamId: null });
+  assert.deepEqual(outcome, { resolved: true, action: "dropped", compacted: 2 });
+  const outbox = store.getSyncOutbox();
+  assert.equal(outbox.inFlight, null);
+  assert.deepEqual(outbox.events.map((event) => event.type), ["sync.compacted", "sync.compacted"]);
+  assert.equal(outbox.streamId, streamId);
+  assert.equal(outbox.acknowledgedSequence, 0);
+});
+
+test("a prepared batch the Platform already accepted needs no rewrite and cannot leak", async (t) => {
+  const { store, batch } = await storeWithPreparedHistory(t);
+  const outcome = await store.resolveInFlightOwnerHistory({ serverAcceptedSequence: batch.toSequence, serverStreamId: store.getSyncOutbox().streamId });
+  assert.deepEqual(outcome, { resolved: true, action: "already_accepted" });
+  assert.ok(store.getSyncOutbox().inFlight, "the accepted batch is left for its normal acknowledgement");
+});
+
+test("an unprovable cursor keeps release blocked and changes nothing", async (t) => {
+  const { store } = await storeWithPreparedHistory(t);
+  const before = JSON.stringify(store.getSyncOutbox());
+  for (const input of [
+    { serverAcceptedSequence: 1, serverStreamId: store.getSyncOutbox().streamId },   // inside the range
+    { serverAcceptedSequence: 0, serverStreamId: "some-other-stream-identity" },     // stream mismatch
+    { serverAcceptedSequence: 5, serverStreamId: null },                              // null stream cannot have progress
+    { serverAcceptedSequence: Number.NaN, serverStreamId: null },
+  ]) assert.equal((await store.resolveInFlightOwnerHistory(input)).resolved, false, JSON.stringify(input));
+  assert.equal(JSON.stringify(store.getSyncOutbox()), before);
+});

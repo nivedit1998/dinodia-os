@@ -17,7 +17,7 @@ const { NATIVE_AUTOMATION_STORE_VERSION, LIMITS } = require("./automations/const
 const { migrateLegacyAutomations } = require("./automations/legacyAdapter");
 const { getSurfaces } = require("./capabilities/devicePresentation");
 const { observationTiming, serializeDevice } = require("./contracts/dinodiaV1");
-const { SYNC_BATCH_MAX_EVENTS, compactOwnerHistoryEvents, compactUnregisteredPropertyDeviceEvents, enqueueSyncEventInState, initialSyncOutbox, nextSyncBatch, normalizeSyncOutbox } = require("./sync/syncOutbox");
+const { SYNC_BATCH_MAX_EVENTS, compactOwnerHistoryEvents, ownerHistoryEventCount, compactUnregisteredPropertyDeviceEvents, enqueueSyncEventInState, initialSyncOutbox, nextSyncBatch, normalizeSyncOutbox } = require("./sync/syncOutbox");
 const { validateCloudConfiguration, projectCloudDevicePolicies } = require("./sync/cloudConfiguration");
 const { activityFor, advanceUsage, capUsageAtLastAlive, endUsageAssignment, endUsageDeviceAvailability, initialUsageState, observeUsage, usageClockTrusted } = require("./sync/usageBuckets");
 const dailyAnalytics = require('./sync/dailyAnalytics');
@@ -26,7 +26,7 @@ const { assertNoRestorePendingSync, ensureInitializedMarkerSync, hasInitializedM
 
 const STORE_MUTATION_CONTEXT = new AsyncLocalStorage();
 const SERIALIZED_STORE_MUTATIONS = Object.freeze([
-  "commit", "mutateAtomically", "persist", "fenceAreaDeletion", "progressAreaDeletion", "assignLogicalDevices", "activateLogicalDevicePolicies", "suppressLogicalDevice", "purgePrivateLogicalDevice", "acknowledgeTenantDeviceRemoval", "eraseOwnerHistoryForHomeCleanup", "upsertDevice", "migrateDeviceIdentity",
+  "commit", "mutateAtomically", "persist", "fenceAreaDeletion", "progressAreaDeletion", "assignLogicalDevices", "activateLogicalDevicePolicies", "suppressLogicalDevice", "purgePrivateLogicalDevice", "acknowledgeTenantDeviceRemoval", "eraseOwnerHistoryForHomeCleanup", "resolveInFlightOwnerHistory", "upsertDevice", "migrateDeviceIdentity",
   "updateDeviceState", "deleteDevice", "deleteDevicesByProtocol", "saveArea", "ensureAreaByName", "removeArea", "deleteArea",
   "saveLabel", "deleteLabel", "saveZigbee", "clearZigbee", "markZigbeeAdapterRemoved", "saveThread", "clearThread",
   "updateDevice", "completeDeviceSetup", "clearDeviceSetup", "rebuildPresentation", "updateMatterCoverCommandList", "updateEntity", "removeEntity",
@@ -1700,6 +1700,30 @@ class Store {
       if (usage.stateAnalytics) { usage.stateAnalytics.days = {}; usage.stateAnalytics.queued = {}; }
       const outbox = state.syncOutbox = normalizeSyncOutbox(state.syncOutbox);
       return compactOwnerHistoryEvents(outbox);
+    });
+  }
+
+  /**
+   * A batch already prepared for upload may carry previous-owner history. The authenticated Platform cursor decides:
+   * already accepted (nothing can leak: it was uploaded for the old owner), or provably not accepted (the same proof the
+   * installation-bootstrap narrowing uses), in which case the prepared copy is dropped and its history compacted. Any
+   * other cursor position cannot be proven, so release stays blocked (resolved:false).
+   */
+  async resolveInFlightOwnerHistory({ serverAcceptedSequence, serverStreamId } = {}) {
+    return this.mutateAtomically((state) => {
+      const outbox = state.syncOutbox = normalizeSyncOutbox(state.syncOutbox);
+      const flight = outbox.inFlight;
+      if (!flight || !ownerHistoryEventCount(flight.events)) return { resolved: true, action: "none" };
+      const accepted = Number(serverAcceptedSequence);
+      if (!Number.isSafeInteger(accepted) || accepted < 0) return { resolved: false, action: "cursor_unusable" };
+      const streamId = serverStreamId == null ? null : String(serverStreamId);
+      const streamProven = streamId === null ? accepted === 0 : streamId === outbox.streamId;
+      if (!streamProven) return { resolved: false, action: "stream_unproven" };
+      if (accepted >= Number(flight.toSequence)) return { resolved: true, action: "already_accepted" };
+      if (accepted !== Number(outbox.acknowledgedSequence)) return { resolved: false, action: "cursor_inside_range" };
+      outbox.inFlight = null;
+      const compacted = compactOwnerHistoryEvents(outbox);
+      return { resolved: true, action: "dropped", compacted: compacted.compacted };
     });
   }
 

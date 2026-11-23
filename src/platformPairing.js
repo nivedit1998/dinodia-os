@@ -768,7 +768,19 @@ class PlatformPairing {
       if (blockedRemoval) throw Object.assign(new Error("The hub has not confirmed the current tenant-device removal policy"), { code: "tenant_device_removal_pending" });
       await this.revokeAllOfflineAuthorisations("home_deregistration");
       const erased = await this.store.eraseOwnerHistoryForHomeCleanup?.() || { compacted: 0, retainedInFlight: 0 };
-      await save("PURGED", { historyEventsCompacted: erased.compacted, inFlightHistoryRetained: erased.retainedInFlight });
+      let inFlightHistoryRetained = erased.retainedInFlight;
+      if (inFlightHistoryRetained > 0) {
+        // A prepared (signed) batch holds previous-owner history. Release stays blocked until the authenticated Platform
+        // cursor proves it was already accepted or was never accepted (then it is dropped and compacted).
+        const outcome = await this.store.resolveInFlightOwnerHistory({
+          serverAcceptedSequence: refreshed.syncAcceptedSequence, serverStreamId: refreshed.syncStreamId });
+        if (!outcome?.resolved) {
+          await save("STARTED", { historyEventsCompacted: erased.compacted, inFlightHistoryRetained });
+          throw Object.assign(new Error("A prepared upload still holds previous-owner history; the Home is not released yet"), { code: "home_cleanup_inflight_history_pending" });
+        }
+        inFlightHistoryRetained = 0;
+      }
+      await save("PURGED", { historyEventsCompacted: erased.compacted, inFlightHistoryRetained });
     }
     if (current !== "ACKNOWLEDGED") {
       await this.requestWithHubIdentity("/api/hub-agent/v2/home-cleanup/acknowledge", { cleanupGeneration: generation, forcedDeviceCount: carried().forcedDeviceIds.length });

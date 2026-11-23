@@ -1784,3 +1784,43 @@ test("a tenant device that cannot be unpaired blocks cleanup until the timeout, 
     pairing.stop();
   } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
 });
+
+test("cleanup is not acknowledged while a prepared upload still holds previous-owner history, and completes once the cursor proves it was never accepted", async () => {
+  const serial = "DINODIA-HOME-CLEANUP-INFLIGHT-HUB";
+  const hubInstallId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const fixture = await pairingFixture({ serial, hubInstallId });
+  try {
+    const { store, vault } = fixture;
+    await store.queueSyncEvent("usage.bucket", "bucket-1", { onSeconds: 10 });
+    await store.queueSyncEvent("temperature.sample", "sample-1", { value: 20 });
+    await store.prepareSyncBatch(hubInstallId, { kind: "dinodia_os", version: "test", capabilities: {} });
+    const streamId = store.getSyncOutbox().streamId;
+    let cursor = { syncStreamId: streamId, syncAcceptedSequence: 1 }; // ambiguous: inside the prepared range
+    const acks = [];
+    const pairing = new PlatformPairing({
+      store, vault, apiUrl: "https://platform.test", serial, intervalMs: 60000, logger: { error() {}, warn() {} },
+      fetchImpl: async (url, options) => {
+        const body = JSON.parse(options.body);
+        if (url.endsWith("/token-state")) return { ok: true, async json() { return cleanupTokenState(hubInstallId); } };
+        if (url.endsWith("/v2/sync")) return { ok: true, async json() { return { configurationRefreshOnly: true, streamId: body.streamId,
+          cloudRevision: 6, configurationAppliedRevision: 0, configuration: { revision: 6 }, ...cursor }; } };
+        if (url.endsWith("/home-cleanup/acknowledge")) { acks.push(body); return { ok: true, async json() { return { ok: true, state: "RELEASED" }; } }; }
+        if (url.endsWith("/heartbeat")) return { ok: true, async json() { return { ok: true, online: true }; } };
+        throw new Error(`Unexpected test route: ${url}`);
+      },
+    });
+    pairing.applyConfiguration = async () => {};
+    await pairing.syncNow();
+    assert.equal(acks.length, 0, "release stays blocked");
+    assert.equal(store.getSyncOutbox().lastErrorCode, "home_cleanup_inflight_history_pending");
+    assert.ok(store.getSyncOutbox().inFlight, "the prepared batch is untouched while unprovable");
+    cursor = { syncStreamId: null, syncAcceptedSequence: 0 }; // the Platform never accepted anything
+    pairing.nextRetryAt = 0;
+    await pairing.syncNow();
+    assert.equal(acks.length, 1);
+    assert.equal(store.getSyncOutbox().inFlight, null);
+    assert.equal(store.getPlatform().homeCleanup.phase, "ACKNOWLEDGED");
+    assert.equal(store.getPlatform().homeCleanup.inFlightHistoryRetained, 0);
+    pairing.stop();
+  } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
+});
