@@ -1750,7 +1750,7 @@ test("a tenant device that cannot be unpaired blocks cleanup until the timeout, 
       store, vault, apiUrl: "https://platform.test", serial, intervalMs: 60000, logger: { error() {}, warn() {} },
       clock: () => now, homeCleanupForceForgetAfterMs: 60_000,
       reconcileTenantDeviceRemoval: async () => false,
-      forceForgetTenantDevice: async (removal) => { forgotten.push(removal.osDeviceId); return true; },
+      forceForgetTenantDevice: async (removal) => { forgotten.push(removal.osDeviceId); return forgotten.length > 1; },
       fetchImpl: async (url, options) => {
         const body = JSON.parse(options.body);
         if (url.endsWith("/token-state")) return { ok: true, async json() { return cleanupTokenState(hubInstallId); } };
@@ -1771,7 +1771,11 @@ test("a tenant device that cannot be unpaired blocks cleanup until the timeout, 
     assert.equal(acks.length, 0, "still inside the timeout");
     now += 31_000; pairing.nextRetryAt = 0;
     await pairing.syncNow();
-    assert.deepEqual(forgotten, ["stuck-zigbee"]);
+    assert.equal(acks.length, 0, "a refused force-forget must keep cleanup pending");
+    assert.equal(store.getPlatform().pendingTenantDeviceRemovals.length, 1);
+    pairing.nextRetryAt = 0;
+    await pairing.syncNow();
+    assert.deepEqual(forgotten, ["stuck-zigbee", "stuck-zigbee"]);
     assert.equal(acks.length, 1);
     assert.equal(acks[0].forcedDeviceCount, 1, "the forced forget is reported");
     assert.equal(store.getPlatform().homeCleanup.phase, "ACKNOWLEDGED");

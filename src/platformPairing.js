@@ -755,9 +755,10 @@ class PlatformPairing {
           const since = Number.isFinite(Date.parse(state.removalBlockedSince[id])) ? Date.parse(state.removalBlockedSince[id]) : this.clock();
           await save("STARTED", { removalBlockedSince: { ...state.removalBlockedSince, [id]: new Date(since).toISOString() } });
           if (this.forceForgetTenantDevice && this.clock() - since >= this.homeCleanupForceForgetAfterMs) {
-            await this.forceForgetTenantDevice(removal);
-            await save("STARTED", { forcedDeviceIds: [...new Set([...state.forcedDeviceIds, id])] });
-            enforced = true;
+            enforced = await this.forceForgetTenantDevice(removal) === true;
+            if (enforced) {
+              await save("STARTED", { forcedDeviceIds: [...new Set([...state.forcedDeviceIds, id])] });
+            }
           }
         }
         if (!enforced) { blockedRemoval = blockedRemoval || removal; continue; }
