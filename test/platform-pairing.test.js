@@ -1686,3 +1686,52 @@ test("a Hub that already applied a newer cleanup generation refuses an older ins
     pairing.stop();
   } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
 });
+
+test("a failure at every cleanup step leaves a resumable durable record; a fresh pairing instance finishes exactly once", async () => {
+  for (const failAt of ["config", "removal", "revoke", "ack"]) {
+    const serial = `DINODIA-HOME-CLEANUP-FAULT-${failAt.toUpperCase()}-HUB`;
+    const hubInstallId = "88888888-8888-4888-8888-888888888888";
+    const fixture = await pairingFixture({ serial, hubInstallId });
+    try {
+      const { store, vault } = fixture;
+      const counts = { refresh: 0, ack: 0, revoke: 0 };
+      const build = (fault) => {
+        const pairing = new PlatformPairing({
+          store, vault, apiUrl: "https://platform.test", serial, intervalMs: 60000, logger: { error() {}, warn() {} },
+          revokeAllOfflineAuthorisations: async () => { counts.revoke += 1; if (fault && failAt === "revoke") throw new Error("crash while revoking"); return 0; },
+          reconcileTenantDeviceRemoval: async () => { if (fault && failAt === "removal") throw new Error("crash while unpairing"); return true; },
+          fetchImpl: async (url, options) => {
+            const body = JSON.parse(options.body);
+            if (url.endsWith("/token-state")) return { ok: true, async json() { return cleanupTokenState(hubInstallId); } };
+            if (url.endsWith("/v2/sync")) { counts.refresh += 1; return { ok: true, async json() { return { configurationRefreshOnly: true, streamId: body.streamId,
+              cloudRevision: 6, configurationAppliedRevision: 0, configuration: { revision: 6 } }; } }; }
+            if (url.endsWith("/home-cleanup/acknowledge")) {
+              counts.ack += 1;
+              if (fault && failAt === "ack") throw new Error("crash before the acknowledgement was sent");
+              return { ok: true, async json() { return { ok: true, state: "RELEASED" }; } };
+            }
+            if (url.endsWith("/heartbeat")) return { ok: true, async json() { return { ok: true, online: true }; } };
+            throw new Error(`Unexpected test route: ${url}`);
+          },
+        });
+        pairing.applyConfiguration = async () => { if (fault && failAt === "config") throw new Error("crash while applying configuration"); };
+        return pairing;
+      };
+      // A pending tenant-device removal exists so the removal step really runs.
+      await store.savePlatform({ pendingTenantDeviceRemovals: [{ osDeviceId: "tenant-dev-1", ownerMembershipId: "m1", cloudRevision: 5 }] });
+      const crashing = build(true);
+      await crashing.syncNow();
+      crashing.stop();
+      const record = store.getPlatform().homeCleanup;
+      assert.notEqual(record?.phase, "ACKNOWLEDGED", `${failAt}: nothing may be acknowledged after the crash`);
+      if (failAt === "ack") assert.equal(record.phase, "PURGED", "the purge is durable before the acknowledgement");
+      else assert.equal(record.phase, "STARTED", `${failAt}: the record shows the work is unfinished`);
+      const restarted = build(false);
+      await restarted.syncNow();
+      restarted.stop();
+      assert.equal(store.getPlatform().homeCleanup.phase, "ACKNOWLEDGED", `${failAt}: a fresh instance finishes`);
+      assert.equal(store.getPlatform().pendingTenantDeviceRemovals.length, 0, `${failAt}: the tenant removal drained`);
+      assert.equal(counts.ack, failAt === "ack" ? 2 : 1, `${failAt}: acknowledged exactly once successfully`);
+    } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
+  }
+});
