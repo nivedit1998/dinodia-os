@@ -17,6 +17,22 @@ const ENV_PATH = "/opt/dinodia-os/.env";
 const IDENTITY_PATH = "/etc/dinodia-os/identity";
 const STATE_PATH = "/var/lib/dinodia-os-updater/state.json";
 const MAX_REQUEST_BYTES = 16 * 1024;
+const UPDATER_RELEASE_ROOT = "/usr/lib/dinodia-os-updater/releases";
+const UPDATER_RELEASE_ID = /^native-v2-[a-f0-9]{24}$/;
+
+/**
+ * The immutable updater release THIS process was started from, fixed at startup from the real path
+ * of its own code (`current` is a symlink that a manual install moves). The manual installer uses it
+ * to prove the restarted process runs the exact new updater release, not a stale predecessor.
+ */
+function runningUpdaterRelease(file = __filename, releaseRoot = UPDATER_RELEASE_ROOT) {
+  try {
+    const releaseDir = path.dirname(path.dirname(path.dirname(fs.realpathSync(file))));
+    const releaseId = path.basename(releaseDir);
+    if (path.dirname(releaseDir) !== releaseRoot || !UPDATER_RELEASE_ID.test(releaseId)) return null;
+    return releaseId;
+  } catch { return null; }
+}
 
 function disabledPolicy() {
   return {
@@ -320,7 +336,8 @@ function requestMatches(input) {
     && !Array.isArray(input.envelope) && Object.keys(input.envelope).sort().join("\n") === "payload\nsignature";
 }
 
-function createUpdaterControlServer({ socketPath = SOCKET_PATH, executor, groupId = null, maxRequestBytes = MAX_REQUEST_BYTES } = {}) {
+function createUpdaterControlServer({ socketPath = SOCKET_PATH, executor, groupId = null, maxRequestBytes = MAX_REQUEST_BYTES, updaterReleaseId = null } = {}) {
+  const updater = Object.freeze({ releaseId: typeof updaterReleaseId === "string" && UPDATER_RELEASE_ID.test(updaterReleaseId) ? updaterReleaseId : null, pid: process.pid });
   if (!executor || typeof executor.execute !== "function" || typeof executor.status !== "function") throw new TypeError("The updater control socket requires a fixed executor");
   const server = net.createServer((socket) => {
     socket.setTimeout(5_000, () => socket.destroy());
@@ -342,7 +359,7 @@ function createUpdaterControlServer({ socketPath = SOCKET_PATH, executor, groupI
       try { input = JSON.parse(data.subarray(0, newline).toString("utf8")); } catch { return reply({ ok: false, code: "INVALID_REQUEST" }); }
       if (!requestMatches(input)) return reply({ ok: false, code: "INVALID_REQUEST" });
       if (input.operation === "status") return reply({ ok: true, status: {
-        ...executor.status(), trustState: executor.policy.enabled === true ? "ready" : "unprovisioned",
+        ...executor.status(), trustState: executor.policy.enabled === true ? "ready" : "unprovisioned", updater,
       } });
       void executor.execute(input.envelope, { authorization: input.authorization }).then(reply, () => reply({ ok: false, code: "UPDATE_FAILED" }));
     });
@@ -367,6 +384,7 @@ function getDinodiaGroupId() {
 
 async function main() {
   if (process.getuid?.() !== 0) throw new Error("updater must run as root");
+  const updaterReleaseId = runningUpdaterRelease();
   const policy = loadRootPolicy();
   const active = (() => {
     try { return JSON.parse(fs.readFileSync(path.join(fs.realpathSync(CURRENT_LINK), "BUILD.json"), "utf8")); } catch { return null; }
@@ -424,7 +442,7 @@ async function main() {
     if (alreadyActive) throw new Error("another updater control service is already active");
     fs.unlinkSync(SOCKET_PATH);
   } catch (error) { if (error.code !== "ENOENT") throw error; }
-  const server = createUpdaterControlServer({ socketPath: SOCKET_PATH, executor, groupId: getDinodiaGroupId() });
+  const server = createUpdaterControlServer({ socketPath: SOCKET_PATH, executor, groupId: getDinodiaGroupId(), updaterReleaseId });
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(SOCKET_PATH, resolve); });
   try {
     fs.chmodSync(SOCKET_PATH, 0o660);
@@ -441,4 +459,4 @@ async function main() {
 
 if (require.main === module) main().catch(() => { process.stderr.write("Dinodia updater service failed closed\n"); process.exitCode = 1; });
 
-module.exports = { loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, checkPredecessorLoadsStore, hostScopeDigest, HOST_SCOPE_PATHS, requestMatches, createUpdaterControlServer, disabledPolicy, MAX_REQUEST_BYTES };
+module.exports = { runningUpdaterRelease, loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, checkPredecessorLoadsStore, hostScopeDigest, HOST_SCOPE_PATHS, requestMatches, createUpdaterControlServer, disabledPolicy, MAX_REQUEST_BYTES };

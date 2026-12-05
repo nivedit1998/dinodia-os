@@ -9,6 +9,77 @@ build_id="${2:?reviewed build identity required}"
 [[ -f "$source_dir/src/updater/service.js" && -f "$source_dir/src/updater/executor.js" && -f "$source_dir/src/updater/releaseManifest.js" && -f "$source_dir/src/updater/rolloutPolicy.js" && -f "$source_dir/src/updater/retention.js" && -f "$source_dir/src/automations/constants.js" && -f "$source_dir/systemd/dinodia-os-updater.service" ]] || { echo "The reviewed updater package is incomplete." >&2; exit 1; }
 id dinodia >/dev/null 2>&1 || { echo "The existing Dinodia service account is unavailable." >&2; exit 1; }
 
+expected_trust="${DINODIA_EXPECTED_UPDATER_TRUST:-}"
+[[ -z "$expected_trust" || "$expected_trust" == unprovisioned || "$expected_trust" == ready ]] || { echo "DINODIA_EXPECTED_UPDATER_TRUST must be unprovisioned or ready." >&2; exit 1; }
+
+control_socket=/run/dinodia-os-updater/control.sock
+main_pid() {
+  local pid
+  pid="$(systemctl show -p MainPID --value dinodia-os-updater.service 2>/dev/null || true)"
+  [[ "$pid" =~ ^[0-9]+$ ]] && echo "$pid" || echo 0
+}
+# Ask the running updater for its status. Prints one JSON line; exit 0 = answered, 3 = not answering.
+updater_status() {
+  node - "$control_socket" <<'NODE'
+const net = require("node:net");
+const socket = net.createConnection(process.argv[2]);
+let data = "";
+const fail = () => { socket.destroy(); process.exit(3); };
+socket.setTimeout(3000, fail);
+socket.on("error", fail);
+socket.on("connect", () => socket.write(JSON.stringify({ operation: "status" }) + "\n"));
+socket.on("data", (chunk) => {
+  data += chunk;
+  const end = data.indexOf("\n");
+  if (end < 0) return;
+  let reply;
+  try { reply = JSON.parse(data.slice(0, end)); } catch { return fail(); }
+  if (reply.ok !== true || !reply.status || typeof reply.status !== "object") return fail();
+  process.stdout.write(JSON.stringify(reply.status) + "\n");
+  socket.destroy();
+  process.exit(0);
+});
+NODE
+}
+# Wait (bounded) until a NEW updater process (pid != not_pid) is active, owns the protected control
+# socket and answers status. If expected_release is set, the process must report exactly that updater
+# release and its own pid (proves it runs the new code, not a stale predecessor). If trust is set,
+# its trust state must equal it. Prints "<pid> <trustState>" on success.
+wait_for_updater() {
+  local not_pid="$1" expected_release="$2" trust="$3" attempt pid status_json verdict
+  for ((attempt = 0; attempt < 120; attempt += 1)); do
+    if ! systemctl is-active --quiet dinodia-os-updater.service; then
+      echo "The updater service is not active." >&2; return 1
+    fi
+    pid="$(main_pid)"
+    if [[ "$pid" -gt 0 && "$pid" -ne "$not_pid" ]] && [[ -S "$control_socket" ]] \
+      && [[ "$(stat -c '%U:%G:%a' "$control_socket" 2>/dev/null || true)" == "root:dinodia:660" ]] \
+      && status_json="$(updater_status)"; then
+      verdict="$(node - "$status_json" "$pid" "$expected_release" "$trust" <<'NODE'
+const [json, pid, release, trust] = process.argv.slice(2);
+const s = JSON.parse(json);
+const reported = s.updater && typeof s.updater === "object" ? s.updater : null;
+if (!["unprovisioned", "ready"].includes(s.trustState)) { console.log("bad-trust"); process.exit(0); }
+if (trust && s.trustState !== trust) { console.log(`trust-mismatch ${s.trustState}`); process.exit(0); }
+if (release) {
+  if (!reported || reported.releaseId !== release) { console.log(`release-mismatch ${reported ? reported.releaseId : "none"}`); process.exit(0); }
+  if (reported.pid !== Number(pid)) { console.log(`pid-mismatch ${reported.pid}`); process.exit(0); }
+}
+console.log(`ok ${s.trustState}`);
+NODE
+)" || verdict="unreadable"
+      case "$verdict" in
+        "ok "*) echo "$pid ${verdict#ok }"; return 0 ;;
+        pid-mismatch*) ;; # the socket still belongs to a stopping process; keep waiting
+        *) echo "The running updater (pid $pid) failed verification: $verdict" >&2; return 1 ;;
+      esac
+    fi
+    sleep 0.25
+  done
+  echo "The updater did not become ready within 30 seconds." >&2
+  return 1
+}
+
 root=/usr/lib/dinodia-os-updater
 release_root="$root/releases"
 current="$root/current"
@@ -31,7 +102,17 @@ complete=0
 old_unit_enabled=0
 old_unit_active=0
 if systemctl is-enabled --quiet dinodia-os-updater.service >/dev/null 2>&1; then old_unit_enabled=1; fi
-if systemctl is-active --quiet dinodia-os-updater.service >/dev/null 2>&1; then old_unit_active=1; fi
+old_pid=0
+failed_pid=0
+if systemctl is-active --quiet dinodia-os-updater.service >/dev/null 2>&1; then
+  old_unit_active=1
+  old_pid="$(main_pid)"
+  if old_status="$(updater_status)" && node -e 'process.exit(JSON.parse(process.argv[1]).busy === true ? 0 : 1)' "$old_status"; then
+    rm -rf -- "$stage" "$backup"
+    echo "The running updater reports an update attempt in progress; nothing was changed. Retry when it is idle." >&2
+    exit 1
+  fi
+fi
 
 restore() {
   local result=$?
@@ -40,6 +121,7 @@ restore() {
     [[ -z "$backup" ]] || rm -rf -- "$backup"
     return "$result"
   fi
+  failed_pid="$(main_pid)"
   systemctl stop dinodia-os-updater.service >/dev/null 2>&1 || true
   if [[ "$unit_switched" -eq 1 ]]; then
     if [[ "$had_unit" -eq 1 ]]; then install -o root -g root -m 0644 "$backup/old-unit" "$unit"; else rm -f -- "$unit"; fi
@@ -54,7 +136,26 @@ restore() {
   if [[ "$policy_created" -eq 1 ]]; then rm -f -- "$policy"; fi
   systemctl daemon-reload >/dev/null 2>&1 || true
   if [[ "$old_unit_enabled" -eq 1 ]]; then systemctl enable dinodia-os-updater.service >/dev/null 2>&1 || true; else systemctl disable dinodia-os-updater.service >/dev/null 2>&1 || true; fi
-  if [[ "$old_unit_active" -eq 1 ]]; then systemctl start dinodia-os-updater.service >/dev/null 2>&1 || true; else systemctl stop dinodia-os-updater.service >/dev/null 2>&1 || true; fi
+  if [[ "$old_unit_active" -eq 1 ]]; then
+    systemctl restart dinodia-os-updater.service >/dev/null 2>&1 || true
+    local restored previous_id=""
+    if [[ "$had_link" -eq 1 ]]; then previous_id="$(basename -- "$(realpath -m "$current")")"; fi
+    # The previous updater may predate identity reporting; require identity only if it reports one.
+    if restored="$(wait_for_updater "$failed_pid" "" "")"; then
+      local reported
+      reported="$(updater_status | node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{const s=JSON.parse(d||"{}");process.stdout.write(s.updater&&s.updater.releaseId?s.updater.releaseId:"")})' 2>/dev/null || true)"
+      if [[ -n "$reported" && "$reported" != "$previous_id" ]]; then
+        echo "UPDATER RESTORE FAILED: the restarted updater reports $reported, expected the previous $previous_id. Manual attention is required." >&2
+      else
+        echo "Updater install failed; the previous updater ${previous_id:-release} was restored and restarted (pid ${restored%% *}, trust ${restored#* })." >&2
+      fi
+    else
+      echo "UPDATER RESTORE FAILED: the previous updater did not restart. Manual attention is required." >&2
+    fi
+  else
+    systemctl stop dinodia-os-updater.service >/dev/null 2>&1 || true
+    echo "Updater install failed; the previous state (updater not running) was restored." >&2
+  fi
   if [[ "$release_installed" -eq 1 ]]; then
     current_real="$(realpath -e "$current" 2>/dev/null || true)"
     if [[ "$current_real" != "$release" ]]; then rm -rf -- "$release"; fi
@@ -99,19 +200,17 @@ install -o root -g root -m 0644 "$unit_tmp" "$unit"
 rm -f -- "$unit_tmp"
 unit_switched=1
 systemctl daemon-reload
-systemctl enable --now dinodia-os-updater.service
-systemctl is-active --quiet dinodia-os-updater.service || { echo "The isolated updater service did not become active." >&2; exit 1; }
-socket_ready=0
-for ((attempt = 0; attempt < 80; attempt += 1)); do
-  if ! systemctl is-active --quiet dinodia-os-updater.service; then break; fi
-  if [[ -S /run/dinodia-os-updater/control.sock ]] \
-    && [[ "$(stat -c '%U:%G:%a' /run/dinodia-os-updater/control.sock 2>/dev/null || true)" == "root:dinodia:660" ]]; then
-    socket_ready=1
-    break
-  fi
-  sleep 0.25
-done
-[[ "$socket_ready" -eq 1 ]] || { echo "The isolated updater service did not create its correctly protected control socket." >&2; exit 1; }
+systemctl enable dinodia-os-updater.service
+# `enable --now` would leave an already running predecessor updater on its old code. Always
+# restart, then prove a NEW process runs the exact new updater release.
+systemctl restart dinodia-os-updater.service
+verified="$(wait_for_updater "$old_pid" "$build_id" "$expected_trust")" || { echo "The new updater did not start and verify; restoring the previous updater." >&2; exit 1; }
+new_pid="${verified%% *}"
+trust_state="${verified#* }"
+[[ "$(realpath -e /proc/"$new_pid"/root 2>/dev/null || echo /)" == / ]] || { echo "The updater process is not in the host root." >&2; exit 1; }
+tr '\0' ' ' </proc/"$new_pid"/cmdline | grep -Fq "/usr/lib/dinodia-os-updater/current/src/updater/service.js" || { echo "The running updater process is not the installed updater service." >&2; exit 1; }
+[[ "$(realpath -e "$current")" == "$release" ]] || { echo "The updater pointer moved during installation." >&2; exit 1; }
 [[ "$(stat -c '%U' /usr/lib/dinodia-os-updater/current/src/updater/service.js)" == root ]] || { echo "Updater executable is not root-owned." >&2; exit 1; }
 complete=1
-echo "Isolated updater installed for reviewed build $build_id; trust remains disabled until approved public-key provisioning."
+echo "Isolated updater installed and running: release=$build_id pid=$new_pid previous_pid=$old_pid trust=$trust_state"
+echo "UPDATER_RUNNING_RELEASE=$build_id UPDATER_PID=$new_pid UPDATER_TRUST=$trust_state"

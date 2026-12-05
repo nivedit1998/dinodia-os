@@ -7,7 +7,7 @@ const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { createUpdaterControlServer, disabledPolicy, loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, requestMatches } = require("../src/updater/service");
+const { createUpdaterControlServer, runningUpdaterRelease, disabledPolicy, loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, requestMatches } = require("../src/updater/service");
 const { initialState } = require("../src/store");
 const { NATIVE_AUTOMATION_STORE_VERSION } = require("../src/automations/constants");
 const { provisionTrustedUpdaterPolicy, validatePolicyFile } = require("../src/updater/trustProvisioning");
@@ -384,11 +384,50 @@ test("local updater IPC exposes only status and signed-envelope apply, never arb
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
   t.after(() => new Promise((resolve) => server.close(resolve)));
 
-  assert.deepEqual(await send(socketPath, JSON.stringify({ operation: "status" })), { ok: true, status: { phase: "idle", trustState: "unprovisioned" } });
+  assert.deepEqual(await send(socketPath, JSON.stringify({ operation: "status" })), { ok: true, status: { phase: "idle", trustState: "unprovisioned", updater: { releaseId: null, pid: process.pid } } });
   const envelope = { payload: { releaseId: "native-v2-test" }, signature: "signed-test-envelope" };
   assert.deepEqual(await send(socketPath, JSON.stringify({ operation: "apply", envelope })), { ok: true, status: { phase: "active" } });
   assert.deepEqual(seen, [envelope]);
   assert.deepEqual(await send(socketPath, JSON.stringify({ operation: "apply", command: "arbitrary-root-command" })), { ok: false, code: "INVALID_REQUEST" });
   assert.equal(requestMatches({ operation: "apply", envelope, shell: "id" }), false);
   assert.deepEqual(await send(socketPath, "x".repeat(1100)), { ok: false, code: "REQUEST_TOO_LARGE" });
+});
+
+test("UPDATER IDENTITY: status reports the exact updater release this process started from (real path, fixed at startup) and its pid", async (t) => {
+  const root = tempRoot(t);
+  const releases = path.join(root, "releases");
+  const oldId = "native-v2-111111111111111111111111";
+  const newId = "native-v2-222222222222222222222222";
+  for (const id of [oldId, newId]) {
+    fs.mkdirSync(path.join(releases, id, "src", "updater"), { recursive: true });
+    fs.writeFileSync(path.join(releases, id, "src", "updater", "service.js"), "");
+  }
+  const current = path.join(root, "current");
+  fs.symlinkSync(path.join(releases, oldId), current);
+  const viaLink = path.join(current, "src", "updater", "service.js");
+  const realReleases = fs.realpathSync(releases);
+  assert.equal(runningUpdaterRelease(viaLink, realReleases), oldId);
+  fs.unlinkSync(current);
+  fs.symlinkSync(path.join(releases, newId), current);
+  assert.equal(runningUpdaterRelease(viaLink, realReleases), newId);
+  // outside the root-owned updater release root, a malformed id, or a missing file: no identity
+  assert.equal(runningUpdaterRelease(viaLink, path.join(root, "elsewhere")), null);
+  fs.mkdirSync(path.join(releases, "native-v2-NOT-AN-ID", "src", "updater"), { recursive: true });
+  fs.writeFileSync(path.join(releases, "native-v2-NOT-AN-ID", "src", "updater", "service.js"), "");
+  assert.equal(runningUpdaterRelease(path.join(releases, "native-v2-NOT-AN-ID", "src", "updater", "service.js"), realReleases), null);
+  assert.equal(runningUpdaterRelease(path.join(root, "missing.js"), realReleases), null);
+
+  const socketPath = path.join(root, "control.sock");
+  const executor = { status: () => ({ phase: "idle", busy: false }), execute: async () => ({ ok: false }), policy: { enabled: false } };
+  const server = createUpdaterControlServer({ socketPath, executor, updaterReleaseId: newId });
+  await new Promise((resolve, reject) => { server.once("error", reject); server.listen(socketPath, resolve); });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const reply = await send(socketPath, JSON.stringify({ operation: "status" }));
+  assert.deepEqual(reply.status.updater, { releaseId: newId, pid: process.pid });
+  assert.equal(reply.status.trustState, "unprovisioned");
+  const bad = createUpdaterControlServer({ socketPath: path.join(root, "x.sock"), executor, updaterReleaseId: "../../etc" });
+  const badSock = path.join(root, "x.sock");
+  await new Promise((resolve, reject) => { bad.once("error", reject); bad.listen(badSock, resolve); });
+  t.after(() => new Promise((resolve) => bad.close(resolve)));
+  assert.equal((await send(badSock, JSON.stringify({ operation: "status" }))).status.updater.releaseId, null);
 });

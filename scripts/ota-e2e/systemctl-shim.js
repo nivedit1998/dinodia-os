@@ -57,13 +57,12 @@ switch (verb) {
   case "stop": halt(service); break;
   case "restart": halt(service); launch(service); break;
   case "show": {
-    const up = Boolean(pidOf(service));
-    const wanted = rest.filter((a) => a.startsWith("ActiveState") || a.startsWith("SubState") || a.startsWith("NRestarts"));
-    const props = { ActiveState: up ? "active" : "failed", SubState: up ? "running" : "failed", NRestarts: "0" };
+    const pid = pidOf(service);
+    const props = { ActiveState: pid ? "active" : "failed", SubState: pid ? "running" : "failed", NRestarts: "0", MainPID: String(pid || 0) };
     const asked = [];
     for (let i = 0; i < args.length; i += 1) if (args[i] === "-p") asked.push(args[i + 1]);
-    for (const key of (asked.length ? asked : Object.keys(props))) process.stdout.write(`${key}=${props[key]}\n`);
-    void wanted;
+    const valueOnly = args.includes("--value");
+    for (const key of (asked.length ? asked : Object.keys(props))) process.stdout.write(valueOnly ? `${props[key]}\n` : `${key}=${props[key]}\n`);
     break;
   }
   default: process.exit(1);

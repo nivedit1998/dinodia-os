@@ -140,6 +140,56 @@ async function waitHealthy(timeoutMs = 60_000) {
     return { releaseId: A.releaseId, installerSocket: sh("stat", ["-c", "%U:%G:%a", "/run/dinodia-os-updater/control.sock"]).trim() };
   });
 
+  await step("MANUAL UPDATER UPGRADE from the already running predecessor: a failed start restores AND restarts the previous updater; a good one replaces the running process with the exact new release", async () => {
+    const A = index.releases.A;
+    const updaterRoot = "/usr/lib/dinodia-os-updater";
+    const newId = () => `native-v2-${crypto.randomBytes(12).toString("hex")}`;
+    const sourceFrom = (id, { broken = false } = {}) => {
+      const dir = `/opt/dinodia-os-releases/${id}`;
+      for (const sub of ["src/updater", "src/automations", "systemd", "scripts"]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+      for (const name of fs.readdirSync(`/opt/dinodia-os-releases/${A.releaseId}/src/updater`)) fs.copyFileSync(`/opt/dinodia-os-releases/${A.releaseId}/src/updater/${name}`, path.join(dir, "src/updater", name));
+      fs.copyFileSync(`/opt/dinodia-os-releases/${A.releaseId}/src/automations/constants.js`, path.join(dir, "src/automations/constants.js"));
+      for (const name of ["dinodia-os-updater.service", "dinodia-updater-policy.disabled.json"]) fs.copyFileSync(`/opt/dinodia-os-releases/${A.releaseId}/systemd/${name}`, path.join(dir, "systemd", name));
+      fs.copyFileSync(`/opt/dinodia-os-releases/${A.releaseId}/scripts/install-updater-service.sh`, path.join(dir, "scripts/install-updater-service.sh"));
+      if (broken) fs.writeFileSync(path.join(dir, "src/updater/service.js"), `"use strict";\nprocess.exit(7);\n`);
+      return dir;
+    };
+    const install = (dir, id, env = {}) => spawnSync("bash", [path.join(dir, "scripts/install-updater-service.sh"), dir, id], { encoding: "utf8", env: { ...process.env, ...env } });
+    const app0 = appPid();
+    const pid0 = updaterPid();
+    const s0 = await status();
+    assert.deepEqual(s0.updater, { releaseId: A.releaseId, pid: pid0 }, "the predecessor updater reports its own release and pid");
+
+    const brokenId = newId();
+    const brokenDir = sourceFrom(brokenId, { broken: true });
+    const failed = install(brokenDir, brokenId, { DINODIA_EXPECTED_UPDATER_TRUST: "unprovisioned" });
+    assert.notEqual(failed.status, 0, "a new updater that cannot start must fail the install");
+    assert.match(failed.stderr, new RegExp(`previous updater ${A.releaseId} was restored and restarted`));
+    assert.equal(fs.realpathSync(`${updaterRoot}/current`), `${updaterRoot}/releases/${A.releaseId}`);
+    assert.equal(fs.existsSync(`${updaterRoot}/releases/${brokenId}`), false);
+    const pid1 = updaterPid();
+    assert.ok(pid1 && pid1 !== pid0, "the previous updater was restarted (new process)");
+    const s1 = await status();
+    assert.deepEqual(s1.updater, { releaseId: A.releaseId, pid: pid1 });
+    assert.equal(s1.trustState, "unprovisioned");
+
+    const goodId = newId();
+    const goodDir = sourceFrom(goodId);
+    const ok = install(goodDir, goodId, { DINODIA_EXPECTED_UPDATER_TRUST: "unprovisioned" });
+    assert.equal(ok.status, 0, ok.stderr);
+    const pid2 = updaterPid();
+    assert.ok(pid2 && pid2 !== pid1, "the running predecessor process was replaced");
+    assert.match(ok.stdout, new RegExp(`UPDATER_RUNNING_RELEASE=${goodId} UPDATER_PID=${pid2} UPDATER_TRUST=unprovisioned`));
+    const s2 = await status();
+    assert.deepEqual(s2.updater, { releaseId: goodId, pid: pid2 }, "the running process is the exact new updater release");
+    assert.equal(s2.trustState, "unprovisioned");
+    assert.equal(fs.realpathSync(`${updaterRoot}/current`), `${updaterRoot}/releases/${goodId}`);
+    assert.equal(appPid(), app0, "the Hub application was not touched");
+    assert.ok(await health());
+    for (const dir of [brokenDir, goodDir]) fs.rmSync(dir, { recursive: true, force: true });
+    return { predecessor: { releaseId: A.releaseId, pid: pid0 }, failedStart: { releaseId: brokenId, restoredPid: pid1 }, upgraded: { releaseId: goodId, pid: pid2 } };
+  });
+
   const before = { store: readStore() };
   await step("NO TRUST: a perfectly valid signed release is refused while trust is unprovisioned", async () => {
     const r = await apply(readEnvelope("B"));
