@@ -22,8 +22,16 @@ const { NATIVE_AUTOMATION_STORE_VERSION } = require("../src/automations/constant
 
 function signWith(signer, bytes) {
   if (!signer.startsWith("external:")) throw new Error("--signer must be external:COMMAND (the approved live signer is never a file key)");
-  const [binary, ...args] = signer.slice(9).split(" ").filter(Boolean);
-  const result = spawnSync(binary, args, { input: bytes, encoding: "utf8", timeout: 180_000, maxBuffer: 4096, env: { PATH: process.env.PATH, LANG: "C", HOME: process.env.HOME } });
+  // `external:["/abs/prog","arg",...]` (JSON, safe for paths with spaces) or a plain space-separated command.
+  const command = signer.slice(9);
+  let parts;
+  if (command.startsWith("[")) {
+    try { parts = JSON.parse(command); } catch { parts = null; }
+    if (!Array.isArray(parts) || !parts.length || parts.some((part) => typeof part !== "string")) throw new Error("--signer external:[...] must be a JSON array of strings");
+  } else parts = command.split(" ").filter(Boolean);
+  const [binary, ...args] = parts;
+  // PIN and touch prompts go to the terminal (stderr is passed through); stdout carries only the signature.
+  const result = spawnSync(binary, args, { input: bytes, stdio: ["pipe", "pipe", "inherit"], encoding: "utf8", timeout: 180_000, maxBuffer: 4096, env: { PATH: process.env.PATH, LANG: "C", HOME: process.env.HOME } });
   if (result.error || result.status !== 0) throw new Error("the signer failed or was cancelled (touch/PIN not given?)");
   return result.stdout.trim();
 }
