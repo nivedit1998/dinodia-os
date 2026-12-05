@@ -81,7 +81,7 @@ const unverifiedFlag = cleanModules ? [] : ["--allow-unverified-modules"];
     if (release.sequence > 0) {
       const signArgs = ["sign", "--release-record", path.join(dir, "release-record.json"), "--hub", HUB, "--key-id", keys.keyId, "--signer", `file:${privateKey}`,
         "--public-key", keys.publicKey, "--artifact-base-url", BASE_URL, "--attempt-id", `attempt-e2e-${release.name}`, "--predecessor-min", "2.0.0", "--predecessor-max", predMax,
-        "--window", "none", "--expires-in-hours", "24", "--out", dir];
+        "--window", "none", "--expires-in-hours", "24", "--approved-host", new URL(BASE_URL).hostname, "--out", dir];
       const dry = await main(signArgs);
       const signed = await main([...signArgs, "--execute", "--confirm-manifest-digest", dry.approvalSummary.manifestDigest]);
       entry.manifest = path.relative(out, signed.manifestPath);

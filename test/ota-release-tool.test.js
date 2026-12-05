@@ -50,7 +50,7 @@ async function toolchain(t, { version = "2.1.0", sequence = "1" } = {}) {
 function signArgs(c, extra = []) {
   return ["sign", "--release-record", path.join(c.out, "release-record.json"), "--hub", "PI-TEST-1", "--key-id", c.keys.keyId, "--signer", `file:${c.privateKey}`,
     "--public-key", c.keys.publicKey, "--artifact-base-url", "https://releases.example.invalid/blobs", "--attempt-id", "attempt-0001", "--predecessor-min", "2.0.0", "--predecessor-max", "2.0.99",
-    "--out", c.out, ...extra];
+    "--approved-host", "releases.example.invalid", "--out", c.out, ...extra];
 }
 
 test("prepare is a dry run by default and builds byte-identical artifacts from identical source", async (t) => {
@@ -100,7 +100,7 @@ test("sign verifies its own signature; verify independently catches tampering, w
   assert.equal(dry.approvalSummary.installWindow, "Europe/London 01:00-04:00", "default window");
   const draft = JSON.parse(fs.readFileSync(dry.draft, "utf8"));
   assert.equal(draft.activation.window.timeZone, "Europe/London");
-  assert.equal(Date.parse(draft.expiresAt) - Date.parse(draft.releasedAt), 24 * 3600_000 + 60_000, "default validity 24 h");
+  assert.equal(Date.parse(draft.expiresAt) - Date.parse(draft.releasedAt), 24 * 3600_000, "default validity 24 h");
   assert.equal(fs.existsSync(path.join(c.out, "manifest.attempt-0001.json")), false, "a dry run signs nothing");
   // Re-running the dry run later shows the SAME frozen draft and digest (the token signs what was reviewed).
   const again = await run(signArgs(c));
@@ -109,7 +109,7 @@ test("sign verifies its own signature; verify independently catches tampering, w
   await assert.rejects(() => run(signArgs(c, ["--execute", "--confirm-manifest-digest", "0".repeat(64)])), /must equal the manifestDigest/);
   await assert.rejects(() => run(signArgs(c, ["--hub", "PI-TEST-2"])), /approve-wave-size 2/);
   await assert.rejects(() => run(signArgs(c, ["--hub", "PI-TEST-1"])), /each --hub may appear once/);
-  await assert.rejects(() => run(signArgs(c, ["--expires-in-hours", "73"])), /between 0 and 72/);
+  await assert.rejects(() => run(signArgs(c, ["--expires-in-hours", "73"])), /between 2 and 72/);
   const signed = await signNow(c);
   const base = ["verify", "--manifest", signed.manifestPath, "--artifact", path.join(c.out, "artifact.tar.gz"), "--public-key", c.keys.publicKey, "--hub-serial", "PI-TEST-1", "--allowed-host", "releases.example.invalid"];
   const ok = await run(base);
@@ -209,4 +209,105 @@ test("packaged dependencies are re-checked against the lockfile inside the artif
   fs.mkdirSync(path.join(extracted, "node_modules/surprise")); fs.writeFileSync(path.join(extracted, "node_modules/surprise/package.json"), JSON.stringify({ version: "1.0.0" }));
   const problems = checkPackagedDependencies(extracted).problems.join("|");
   assert.match(problems, /MISSING/); assert.match(problems, /surprise: packaged but not a locked production dependency/);
+});
+
+// ---- Regression tests (Codex review, 5 Dec 2026): 72 h ceiling on every path, reused drafts, URL approval ----
+
+function editDraft(c, attemptId, edit) {
+  const file = path.join(c.out, `draft.${attemptId}.json`);
+  const draft = JSON.parse(fs.readFileSync(file, "utf8")); edit(draft);
+  fs.writeFileSync(file, `${JSON.stringify(draft, null, 2)}\n`);
+}
+const iso = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
+
+test("LIFETIME: invalid or excessive --expires-in-hours is refused before any draft exists", async (t) => {
+  const c = await toolchain(t);
+  for (const bad of ["0", "-1", "1", "1.5", "72.01", "73", "100", "abc", "24h", "1e1", "", " 24", "NaN", "Infinity"]) {
+    await assert.rejects(() => run(signArgs(c, ["--expires-in-hours", bad, "--attempt-id", "attempt-bad"])), /between 2 and 72/, `rejects ${JSON.stringify(bad)}`);
+  }
+  assert.equal(fs.existsSync(path.join(c.out, "draft.attempt-bad.json")), false, "no draft written for a refused lifetime");
+  const max = await run(signArgs(c, ["--expires-in-hours", "72", "--attempt-id", "attempt-max"]));
+  assert.equal(max.approvalSummary.offerLifetimeHours, 72);
+  assert.equal(Date.parse(max.approvalSummary.offerValidUntil) - Date.parse(max.approvalSummary.offerValidFrom), 72 * 3600_000, "exactly 72 h, not 72 h + slack");
+  const signed = await signNow(c, ["--expires-in-hours", "72", "--attempt-id", "attempt-max"]);
+  const verified = await run(["verify", "--manifest", signed.manifestPath, "--artifact", path.join(c.out, "artifact.tar.gz"), "--public-key", c.keys.publicKey, "--hub-serial", "PI-TEST-1", "--allowed-host", "releases.example.invalid"]);
+  assert.equal(verified.ok, true, "a 72 h manifest passes the Hub verifier under the 72 h policy ceiling");
+});
+
+test("LIFETIME: --execute re-checks the draft on disk; an edited lifetime beyond 72 h, non-positive or malformed is never signed", async (t) => {
+  const c = await toolchain(t);
+  const cases = [
+    ["excessive", (d) => { d.expiresAt = iso(Date.parse(d.releasedAt) + 72 * 3600_000 + 1000); }, /approved maximum is 72 h/],
+    ["week", (d) => { d.expiresAt = iso(Date.parse(d.releasedAt) + 7 * 24 * 3600_000); }, /approved maximum is 72 h/],
+    ["backdated", (d) => { d.releasedAt = iso(Date.parse(d.expiresAt) - 80 * 3600_000); d.activation.notBefore = d.releasedAt; }, /approved maximum is 72 h/],
+    ["inverted", (d) => { d.expiresAt = d.releasedAt; }, /must be positive/],
+    ["malformed", (d) => { d.expiresAt = "tomorrow"; }, /exact UTC timestamps/],
+    ["expiring", (d) => { d.expiresAt = iso(Date.now() + 30 * 60_000); }, /expires within an hour/],
+    ["notBefore-outside", (d) => { d.activation.notBefore = d.expiresAt; }, /notBefore must fall inside/],
+  ];
+  for (const [name, edit, error] of cases) {
+    const attempt = `attempt-${name}`;
+    const dry = await run(signArgs(c, ["--attempt-id", attempt]));
+    editDraft(c, attempt, edit);
+    await assert.rejects(() => run(signArgs(c, ["--attempt-id", attempt, "--execute", "--confirm-manifest-digest", dry.approvalSummary.manifestDigest])), error, name);
+    await assert.rejects(() => run(signArgs(c, ["--attempt-id", attempt])), /./, `${name}: the edited draft cannot be re-shown either`);
+    assert.equal(fs.existsSync(path.join(c.out, `manifest.${attempt}.json`)), false, `${name}: nothing signed`);
+  }
+});
+
+test("REUSED DRAFT: a changed lifetime, Hub, host or start time needs a new attempt; a signed attempt is never re-signed", async (t) => {
+  const c = await toolchain(t);
+  const first = await run(signArgs(c, ["--expires-in-hours", "24"]));
+  assert.equal((await run(signArgs(c, ["--expires-in-hours", "24"]))).approvalSummary.manifestDigest, first.approvalSummary.manifestDigest, "identical re-run shows the same frozen draft");
+  await assert.rejects(() => run(signArgs(c, ["--expires-in-hours", "72"])), /different draft already exists/, "a longer lifetime is not silently replaced by the old draft");
+  await assert.rejects(() => run(signArgs(c, ["--expires-in-hours", "12"])), /different draft already exists/);
+  await assert.rejects(() => run(signArgs(c, ["--artifact-base-url", "https://releases.example.invalid/other"])), /different draft already exists/);
+  await assert.rejects(() => run(signArgs(c, ["--not-before", "2099-01-01T00:00:00Z"])), /./, "an explicit different start time is refused");
+  const signed = await run(signArgs(c, ["--execute", "--confirm-manifest-digest", first.approvalSummary.manifestDigest]));
+  assert.ok(fs.existsSync(signed.manifestPath));
+  await assert.rejects(() => run(signArgs(c, ["--execute", "--confirm-manifest-digest", first.approvalSummary.manifestDigest])), /EEXIST|already/, "re-executing a signed attempt never produces a second signature");
+  await assert.rejects(() => run(signArgs(c)), /already signed/, "a signed attempt is not shown again as if reviewable");
+  // A draft whose key id was swapped on disk is refused on execute.
+  const dry2 = await run(signArgs(c, ["--attempt-id", "attempt-keyswap"]));
+  editDraft(c, "attempt-keyswap", (d) => { d.signingKeyId = "TEST-OTHER"; });
+  await assert.rejects(() => run(signArgs(c, ["--attempt-id", "attempt-keyswap", "--execute", "--confirm-manifest-digest", dry2.approvalSummary.manifestDigest])), /--key-id differs/);
+});
+
+test("URL APPROVAL: the summary shows the exact artifact URL and only the approved release host is ever signed", async (t) => {
+  const c = await toolchain(t);
+  const sha = c.prepared.record.artifactSha256;
+  const dry = await run(signArgs(c));
+  assert.equal(dry.approvalSummary.artifactUrl, `https://releases.example.invalid/blobs/${sha}.tar.gz`);
+  assert.equal(dry.approvalSummary.approvedArtifactHost, "releases.example.invalid");
+  await assert.rejects(() => run(signArgs(c, ["--attempt-id", "attempt-nohost"]).filter((x, i, a) => x !== "--approved-host" && a[i - 1] !== "--approved-host")), /--approved-host is required/);
+  for (const host of ["Releases.example.invalid", "https://releases.example.invalid", "releases.example.invalid:443", "releases.example.invalid/blobs", "*.example.invalid", "localhost", "203.0.113.7", ""]) {
+    await assert.rejects(() => run(signArgs(c, ["--attempt-id", "attempt-badhost"]).map((x, i, a) => (a[i - 1] === "--approved-host" ? host : x))), /--approved-host must be/, `refuses approved host ${JSON.stringify(host)}`);
+  }
+  const bases = {
+    "wrong-host": "https://evil.example.invalid/blobs",
+    "lookalike": "https://releases.example.invalid.evil.example/blobs",
+    "http": "http://releases.example.invalid/blobs",
+    "port": "https://releases.example.invalid:8443/blobs",
+    "userinfo": "https://user@releases.example.invalid/blobs",
+    "query": "https://releases.example.invalid/blobs?x=1",
+    "fragment": "https://releases.example.invalid/blobs#x",
+    "dotdot": "https://releases.example.invalid/blobs/../other",
+    "uppercase": "https://RELEASES.example.invalid/blobs",
+  };
+  for (const [name, base] of Object.entries(bases)) {
+    await assert.rejects(() => run(signArgs(c, ["--attempt-id", `attempt-url-${name}`, "--artifact-base-url", base])), /not an exact https:\/\/releases\.example\.invalid\//, name);
+    assert.equal(fs.existsSync(path.join(c.out, `draft.attempt-url-${name}.json`)), false, `${name}: no draft written`);
+  }
+  // Approving a different host at execute time than at review time is refused.
+  await assert.rejects(() => run(signArgs(c, ["--execute", "--confirm-manifest-digest", dry.approvalSummary.manifestDigest]).map((x, i, a) => (a[i - 1] === "--approved-host" ? "other.example.invalid" : x))), /not an exact https:\/\/other\.example\.invalid\//);
+  // A draft whose URL was edited on disk (same digest file, different host or file name) is refused on execute.
+  for (const [name, url] of [["host", `https://evil.example.invalid/blobs/${sha}.tar.gz`], ["file", `https://releases.example.invalid/blobs/${"0".repeat(64)}.tar.gz`]]) {
+    const attempt = `attempt-urledit-${name}`;
+    const d = await run(signArgs(c, ["--attempt-id", attempt]));
+    editDraft(c, attempt, (draft) => { draft.artifactUrl = url; });
+    await assert.rejects(() => run(signArgs(c, ["--attempt-id", attempt, "--execute", "--confirm-manifest-digest", d.approvalSummary.manifestDigest])), /approved release host/, name);
+  }
+  const signed = await run(signArgs(c, ["--execute", "--confirm-manifest-digest", dry.approvalSummary.manifestDigest]));
+  assert.equal(signed.approvalSummary.artifactUrl, `https://releases.example.invalid/blobs/${sha}.tar.gz`, "the signed manifest carries exactly the URL that was shown");
+  assert.equal(JSON.parse(fs.readFileSync(signed.manifestPath, "utf8")).payload.artifactUrl, signed.approvalSummary.artifactUrl);
 });

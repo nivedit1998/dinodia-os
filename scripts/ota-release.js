@@ -23,7 +23,7 @@ const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const { spawnSync } = require("node:child_process");
-const { canonicalJson, verifyReleaseManifest, verifyArtifactDigest, V2_ROLLBACK_POLICY, V2_STORE_COMPATIBILITY } = require("../src/updater/releaseManifest");
+const { canonicalJson, strictUtc, verifyReleaseManifest, verifyArtifactDigest, V2_ROLLBACK_POLICY, V2_STORE_COMPATIBILITY, APPROVED_MAX_MANIFEST_LIFETIME_MS } = require("../src/updater/releaseManifest");
 const { safeArchivePath, extractSafeUstarGzipFile, sha256File } = require("../src/updater/executor");
 const { packageSourceFingerprint, hostScopeDigest } = require("../src/updater/service");
 const { NATIVE_AUTOMATION_STORE_VERSION } = require("../src/automations/constants");
@@ -294,6 +294,41 @@ function externalSign(command, bytes) {
   return signature;
 }
 
+const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+const MIN_REMAINING_MS = 60 * 60 * 1000;
+
+function approvedHostOption(options) {
+  const host = need(options, "approved-host");
+  if (typeof host !== "string" || !HOST_PATTERN.test(host) || !/[a-z]/.test(host.split(".").at(-1))) fail("--approved-host must be the exact lowercase release hostname approved for this Hub trust policy (no scheme, port or path)");
+  return host;
+}
+
+/**
+ * Checks applied to EVERY draft before it is shown or signed: a new draft, a reused draft and the
+ * draft loaded by --execute. The draft file is plain JSON on disk, so it is never trusted as-is.
+ */
+function checkDraft(payload, { keyId, approvedHost, now }) {
+  if (!payload || typeof payload !== "object") fail("the reviewed draft is not a manifest payload");
+  if (payload.signingKeyId !== keyId) fail("--key-id differs from the reviewed draft");
+  if (!strictUtc(payload.releasedAt) || !strictUtc(payload.expiresAt) || !strictUtc(payload.activation?.notBefore)) fail("the draft's releasedAt, expiresAt and activation.notBefore must be exact UTC timestamps");
+  const releasedAt = Date.parse(payload.releasedAt); const expiresAt = Date.parse(payload.expiresAt); const notBefore = Date.parse(payload.activation.notBefore);
+  const lifetime = expiresAt - releasedAt;
+  if (!(lifetime > 0)) fail("the draft's offer lifetime must be positive (expiresAt after releasedAt)");
+  if (lifetime > APPROVED_MAX_MANIFEST_LIFETIME_MS) fail(`the draft's offer lifetime is ${(lifetime / 3600_000).toFixed(2)} h; the approved maximum is 72 h`);
+  if (releasedAt > now + 5 * 60 * 1000) fail("the draft's releasedAt is in the future");
+  if (expiresAt - now < MIN_REMAINING_MS) fail("the reviewed draft expires within an hour; prepare a new attempt id and review it again");
+  if (notBefore < releasedAt || notBefore >= expiresAt) fail("the draft's activation.notBefore must fall inside its validity");
+  let url;
+  try { url = new URL(payload.artifactUrl); } catch { fail("the draft's artifactUrl is not a valid URL"); }
+  const expectedTail = `/${payload.artifactSha256}.tar.gz`;
+  if (url.protocol !== "https:" || url.hostname !== approvedHost || url.port || url.username || url.password || url.search || url.hash
+    || !url.pathname.endsWith(expectedTail) || url.pathname.includes("\\") || url.pathname.split("/").some((part) => part === "." || part === "..")
+    || url.href !== payload.artifactUrl) {
+    fail(`the artifact URL ${JSON.stringify(payload.artifactUrl)} is not an exact https://${approvedHost}/…${expectedTail} URL on the approved release host`);
+  }
+  return { lifetime, url: url.href };
+}
+
 function sign(options) {
   const outDir = path.resolve(need(options, "out"));
   const attemptId = need(options, "attempt-id");
@@ -302,6 +337,7 @@ function sign(options) {
   const keyId = need(options, "key-id");
   const signer = need(options, "signer");
   const publicKey = loadPublicKey(need(options, "public-key"));
+  const approvedHost = approvedHostOption(options);
   if (!keyId.startsWith(TEST_KEY_PREFIX) && !options["external-approved"] && signer.startsWith("file:")) fail("a file-based signer is allowed only for TEST- keys; production signing must use an external/hardware signer");
   let payload;
   if (!options.execute) {
@@ -315,8 +351,9 @@ function sign(options) {
     const approvedWave = options["approve-wave-size"] === undefined ? 1 : Number(options["approve-wave-size"]);
     if (!Number.isSafeInteger(approvedWave) || approvedWave < 1 || approvedWave > 100) fail("--approve-wave-size must be 1-100");
     if (hubs.length !== approvedWave) fail(`this wave lists ${hubs.length} Hub(s); pass --approve-wave-size ${hubs.length} to confirm (the D29 pilot targets exactly one Hub)`);
-    const hours = Number(options["expires-in-hours"] || 24);
-    if (!(hours > 0 && hours <= 72)) fail("--expires-in-hours must be between 0 and 72");
+    const hoursText = String(options["expires-in-hours"] ?? "24");
+    const hours = /^\d{1,2}(\.\d{1,2})?$/.test(hoursText) ? Number(hoursText) : NaN;
+    if (!(hours >= 2 && hours * 3600_000 <= APPROVED_MAX_MANIFEST_LIFETIME_MS)) fail("--expires-in-hours must be a number of hours between 2 and 72 (D29: 24 by default, 72 at most)");
     const windowSpec = options.window || DEFAULT_WINDOW;
     const window = windowSpec === "none" ? null : (() => {
       const match = /^([A-Za-z_]+(?:\/[A-Za-z_+-]+)*)@(\d{2}):(\d{2})-(\d{2}):(\d{2})$/.exec(windowSpec);
@@ -326,11 +363,12 @@ function sign(options) {
     const now = Date.now();
     const iso = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
     const base = need(options, "artifact-base-url").replace(/\/$/, "");
+    const releasedMs = Math.floor((now - 60_000) / 1000) * 1000;
     payload = {
       version: 2, releaseId: record.releaseId, releaseVersion: record.releaseVersion, channel: "stable", targetArch: "aarch64",
       minimumApiVersion: 2, apiVersion: 2, minimumStoreSchemaVersion: record.storeSchemaVersion, storeSchemaVersion: record.storeSchemaVersion,
       artifactUrl: `${base}/${record.artifactSha256}.tar.gz`, artifactSha256: record.artifactSha256, artifactSize: record.artifactSize,
-      signingKeyId: keyId, releasedAt: iso(now - 60_000), expiresAt: iso(now + hours * 3600_000),
+      signingKeyId: keyId, releasedAt: iso(releasedMs), expiresAt: iso(releasedMs + Math.round(hours * 3600) * 1000),
       rollbackPolicy: V2_ROLLBACK_POLICY, attemptId,
       sequence: record.sequence, sourceCommit: record.sourceCommit, targetHubSerials: hubs,
       minimumPredecessorVersion: need(options, "predecessor-min"), maximumPredecessorVersion: need(options, "predecessor-max"),
@@ -339,17 +377,22 @@ function sign(options) {
     };
     // Re-running the dry run for the same attempt shows the frozen draft again, but only if nothing
     // except its timestamps would change; any other difference needs a new attempt id.
+    // The lifetime and any explicit --not-before are part of what was reviewed, so they must match too.
+    checkDraft(payload, { keyId, approvedHost, now });
     if (fs.existsSync(draftPath)) {
+      if (fs.existsSync(path.join(outDir, `manifest.${attemptId}.json`))) fail(`attempt ${attemptId} is already signed; use a new --attempt-id`);
       const existing = readJson(draftPath);
-      const strip = (value) => canonicalJson({ ...value, releasedAt: null, expiresAt: null, activation: { ...value.activation, notBefore: null } });
+      const strip = (value) => canonicalJson({ ...value, releasedAt: null, expiresAt: null, activation: { ...value.activation, notBefore: null },
+        lifetimeMs: Date.parse(value.expiresAt) - Date.parse(value.releasedAt) });
       if (strip(existing) !== strip(payload)) fail(`a different draft already exists for attempt ${attemptId}; use a new --attempt-id`);
+      if (options["not-before"] && existing.activation?.notBefore !== options["not-before"]) fail(`a different draft already exists for attempt ${attemptId}; use a new --attempt-id`);
       payload = existing;
     } else writeNew(draftPath, `${JSON.stringify(payload, null, 2)}\n`);
   } else {
     try { payload = readJson(draftPath); } catch { fail(`no reviewed draft at ${draftPath}: run the same sign command WITHOUT --execute first`); }
-    if (payload.signingKeyId !== keyId) fail("--key-id differs from the reviewed draft");
-    if (Date.parse(payload.expiresAt) - Date.now() < 60 * 60 * 1000) fail("the reviewed draft expires within an hour; prepare a new attempt id and review it again");
   }
+  // Re-checked here for every path, including --execute: a draft edited on disk after review is refused.
+  const checked = checkDraft(payload, { keyId, approvedHost, now: Date.now() });
   const canonical = Buffer.from(canonicalJson(payload), "utf8");
   const manifestDigest = sha256(canonical);
   const window = payload.activation?.window;
@@ -357,9 +400,9 @@ function sign(options) {
   // What the approver must see before anything is signed: exact Hubs, release and window.
   const approvalSummary = {
     targetHubs: payload.targetHubSerials, waveSize: payload.targetHubSerials.length, releaseId: payload.releaseId, releaseVersion: payload.releaseVersion, sequence: payload.sequence,
-    sourceCommit: payload.sourceCommit, artifactSha256: payload.artifactSha256, artifactSize: payload.artifactSize,
+    sourceCommit: payload.sourceCommit, artifactUrl: checked.url, approvedArtifactHost: approvedHost, artifactSha256: payload.artifactSha256, artifactSize: payload.artifactSize,
     installWindow: window ? `${window.timeZone} ${hhmm(window.startMinute)}-${hhmm(window.endMinute)}` : "ANY TIME (no window)",
-    notBefore: payload.activation.notBefore, offerValidUntil: payload.expiresAt, signingKeyId: keyId, manifestDigest,
+    notBefore: payload.activation.notBefore, offerValidFrom: payload.releasedAt, offerValidUntil: payload.expiresAt, offerLifetimeHours: Math.round(checked.lifetime / 36_000) / 100, signingKeyId: keyId, manifestDigest,
   };
   if (!options.execute) return { dryRun: true, draft: draftPath, approvalSummary, next: "re-run the same command with --execute --confirm-manifest-digest <manifestDigest above>; touch the token when asked" };
   if (options["confirm-manifest-digest"] !== manifestDigest) fail("--confirm-manifest-digest must equal the manifestDigest shown by the dry run (a manifest is signed only after its exact Hubs, release and window were shown)");
@@ -406,7 +449,7 @@ async function verify(options) {
   const policy = {
     enabled: true, approvedChannel: "stable", targetArch: "aarch64", apiVersion: 2, storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION,
     signingKeyId: manifest.payload?.signingKeyId, releaseSigningPublicKey: publicKey, allowedArtifactHosts: options["allowed-host"] || fail("--allowed-host is required"),
-    maxManifestLifetimeMs: 7 * 24 * 3600_000,
+    maxManifestLifetimeMs: APPROVED_MAX_MANIFEST_LIFETIME_MS,
   };
   const verified = verifyReleaseManifest(manifest, policy, {
     now: Date.now(), requireVersion: 2, hubSerial: hub, sequenceFloor: 0,

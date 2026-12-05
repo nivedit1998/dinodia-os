@@ -40,7 +40,7 @@ test("updater trust policy is root-owned, bounded, Ed25519-only and safely disab
   const valid = {
     enabled: true, approvedChannel: "stable", targetArch: "aarch64", apiVersion: 2, storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION,
     signingKeyId: "release-key-1", releaseSigningPublicKey: pair.publicKey.export({ type: "spki", format: "pem" }).toString(),
-    allowedArtifactHosts: ["releases.example.invalid"], maxManifestLifetimeMs: 604800000,
+    allowedArtifactHosts: ["releases.example.invalid"], maxManifestLifetimeMs: 259200000,
     downloadTimeoutMs: 60000, minimumFreeBytes: 67108864,
   };
   fs.writeFileSync(policyPath, JSON.stringify(valid), { mode: 0o600 });
@@ -72,7 +72,7 @@ function updaterTrustFixture(t) {
     signingKeyId: "disposable-test-release-key",
     releaseSigningPublicKey: pair.publicKey.export({ type: "spki", format: "pem" }).toString(),
     allowedArtifactHosts: ["releases.example.invalid"],
-    maxManifestLifetimeMs: 604800000,
+    maxManifestLifetimeMs: 259200000,
     downloadTimeoutMs: 60000,
     minimumFreeBytes: 67108864,
   };
@@ -101,6 +101,46 @@ test("owner policy-candidate builder accepts only approved public Ed25519 materi
   assert.equal(JSON.stringify(result).includes("PRIVATE KEY"), false);
   assert.equal(result.publicKeyFingerprint, validatePolicyFile(candidatePath, { ownerUid: process.getuid?.() ?? 0 }).fingerprint);
   assert.match(result.policySha256, /^[a-f0-9]{64}$/);
+  assert.equal(policy.maxManifestLifetimeMs, 72 * 3600_000, "D29: the proposed trust policy caps every offer at 72 h");
+});
+
+test("LIFETIME CEILING: the Hub loads a 72 h policy, refuses a looser one, and its verifier rejects a manifest valid for more than 72 h", (t) => {
+  const { APPROVED_MAX_MANIFEST_LIFETIME_MS, verifyReleaseManifest } = require("../src/updater/releaseManifest");
+  assert.equal(APPROVED_MAX_MANIFEST_LIFETIME_MS, 72 * 3600_000);
+  assert.equal(disabledPolicy().maxManifestLifetimeMs, APPROVED_MAX_MANIFEST_LIFETIME_MS);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(__dirname, "..", "systemd", "dinodia-updater-policy.disabled.json"), "utf8")).maxManifestLifetimeMs, APPROVED_MAX_MANIFEST_LIFETIME_MS);
+  const root = tempRoot(t);
+  const policyDir = path.join(root, "etc"); fs.mkdirSync(policyDir, { mode: 0o700 });
+  const policyPath = path.join(policyDir, "updater-policy.json");
+  const pair = crypto.generateKeyPairSync("ed25519");
+  const base = {
+    enabled: true, approvedChannel: "stable", targetArch: "aarch64", apiVersion: 2, storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION,
+    signingKeyId: "release-key-1", releaseSigningPublicKey: pair.publicKey.export({ type: "spki", format: "pem" }).toString(),
+    allowedArtifactHosts: ["releases.example.invalid"], downloadTimeoutMs: 60000, minimumFreeBytes: 67108864,
+  };
+  const expectedOwnerUid = process.getuid?.() ?? 0;
+  const load = (value) => { fs.writeFileSync(policyPath, JSON.stringify({ ...base, maxManifestLifetimeMs: value }), { mode: 0o600 }); fs.chmodSync(policyPath, 0o600); return loadRootPolicy(policyPath, { expectedOwnerUid }); };
+  assert.equal(load(72 * 3600_000).enabled, true, "exactly 72 h is accepted");
+  assert.equal(load(24 * 3600_000).enabled, true, "a tighter ceiling is accepted");
+  for (const loose of [72 * 3600_000 + 1, 7 * 24 * 3600_000, 30 * 24 * 3600_000]) assert.equal(load(loose).enabled, false, `${loose} ms is refused (updater stays disabled)`);
+  const policy = load(72 * 3600_000);
+  const now = Date.parse("2026-12-06T12:00:00Z");
+  const iso = (ms) => new Date(ms).toISOString().replace(".000Z", "Z");
+  const sha = "a".repeat(64);
+  const payload = (lifetimeMs) => ({
+    version: 2, releaseId: "native-v2-000000000000000000000001", releaseVersion: "2.0.4", channel: "stable", targetArch: "aarch64", minimumApiVersion: 2, apiVersion: 2,
+    minimumStoreSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION, storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION, artifactUrl: `https://releases.example.invalid/blobs/${sha}.tar.gz`,
+    artifactSha256: sha, artifactSize: 4096, signingKeyId: "release-key-1", releasedAt: iso(now - 3600_000), expiresAt: iso(now - 3600_000 + lifetimeMs),
+    rollbackPolicy: "restore-previous-release-keep-store", attemptId: "attempt-ceiling", sequence: 1, sourceCommit: "0".repeat(40), targetHubSerials: ["PI-1"],
+    minimumPredecessorVersion: "2.0.3", maximumPredecessorVersion: "2.0.3", storeWriteCompatibility: "backward-compatible-writes",
+    activation: { notBefore: iso(now - 3600_000), jitterSeconds: 0, window: null },
+  });
+  const { canonicalJson } = require("../src/updater/releaseManifest");
+  const signed = (p) => ({ payload: p, signature: crypto.sign(null, Buffer.from(canonicalJson(p)), pair.privateKey).toString("base64url") });
+  const context = { now, requireVersion: 2, hubSerial: "PI-1", sequenceFloor: 0, activeRelease: { releaseId: "x", releaseVersion: "2.0.3", manifestDigest: null } };
+  assert.equal(verifyReleaseManifest(signed(payload(72 * 3600_000)), policy, context).ok, true, "a 72 h manifest verifies");
+  assert.equal(verifyReleaseManifest(signed(payload(72 * 3600_000 + 1000)), policy, context).code, "MANIFEST_EXPIRED_OR_UNBOUNDED", "72 h + 1 s is refused");
+  assert.equal(verifyReleaseManifest(signed(payload(7 * 24 * 3600_000)), { ...policy, maxManifestLifetimeMs: undefined }, context).code, "MANIFEST_EXPIRED_OR_UNBOUNDED", "the verifier's own fallback is 72 h too");
 });
 
 test("owner policy-candidate builder rejects private, non-Ed25519, unsafe or duplicate-host inputs", (t) => {

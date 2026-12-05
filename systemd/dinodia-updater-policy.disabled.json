@@ -7,7 +7,7 @@
   "signingKeyId": "",
   "releaseSigningPublicKey": "",
   "allowedArtifactHosts": [],
-  "maxManifestLifetimeMs": 604800000,
+  "maxManifestLifetimeMs": 259200000,
   "downloadTimeoutMs": 60000,
   "minimumFreeBytes": 67108864
 }

@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { NATIVE_AUTOMATION_STORE_VERSION } = require("../src/automations/constants");
 const { validatePolicyFile } = require("../src/updater/trustProvisioning");
+const { APPROVED_MAX_MANIFEST_LIFETIME_MS } = require("../src/updater/releaseManifest");
 
 const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
@@ -75,7 +76,7 @@ function createCandidate({ publicKeyPath, keyId, hosts, outputPath }, { ownerUid
     signingKeyId: keyId,
     releaseSigningPublicKey: publicKey,
     allowedArtifactHosts: hosts,
-    maxManifestLifetimeMs: 7 * 24 * 60 * 60 * 1000,
+    maxManifestLifetimeMs: APPROVED_MAX_MANIFEST_LIFETIME_MS,
     downloadTimeoutMs: 60_000,
     minimumFreeBytes: 64 * 1024 * 1024,
   };

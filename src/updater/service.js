@@ -7,6 +7,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { NativeReleaseExecutor, sha256File } = require("./executor");
 const { NATIVE_AUTOMATION_STORE_VERSION } = require("../automations/constants");
+const { APPROVED_MAX_MANIFEST_LIFETIME_MS } = require("./releaseManifest");
 
 const POLICY_PATH = "/etc/dinodia-os/updater-policy.json";
 const SOCKET_PATH = "/run/dinodia-os-updater/control.sock";
@@ -21,7 +22,7 @@ function disabledPolicy() {
   return {
     enabled: false, approvedChannel: "stable", targetArch: "aarch64", apiVersion: 2,
     storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION, signingKeyId: "", releaseSigningPublicKey: "",
-    allowedArtifactHosts: [], maxManifestLifetimeMs: 7 * 24 * 60 * 60 * 1000,
+    allowedArtifactHosts: [], maxManifestLifetimeMs: APPROVED_MAX_MANIFEST_LIFETIME_MS,
     downloadTimeoutMs: 60_000, minimumFreeBytes: 64 * 1024 * 1024,
   };
 }
@@ -45,7 +46,7 @@ function loadRootPolicy(policyPath = POLICY_PATH, { expectedOwnerUid = 0 } = {})
       || policy.allowedArtifactHosts.some((host) => typeof host !== "string" || host !== host.toLowerCase() || !/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host))) return disabledPolicy();
     const key = crypto.createPublicKey(policy.releaseSigningPublicKey);
     if (key.asymmetricKeyType !== "ed25519") return disabledPolicy();
-    for (const [name, minimum, maximum] of [["maxManifestLifetimeMs", 60_000, 30 * 24 * 60 * 60 * 1000], ["downloadTimeoutMs", 1_000, 120_000], ["minimumFreeBytes", 64 * 1024 * 1024, 4 * 1024 * 1024 * 1024]]) {
+    for (const [name, minimum, maximum] of [["maxManifestLifetimeMs", 60_000, APPROVED_MAX_MANIFEST_LIFETIME_MS], ["downloadTimeoutMs", 1_000, 120_000], ["minimumFreeBytes", 64 * 1024 * 1024, 4 * 1024 * 1024 * 1024]]) {
       const value = policy[name];
       if (value !== undefined && (!Number.isSafeInteger(value) || value < minimum || value > maximum)) return disabledPolicy();
     }

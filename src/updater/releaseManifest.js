@@ -18,6 +18,9 @@ const PAYLOAD_KEYS_V2 = Object.freeze([
 ]);
 const V2_ROLLBACK_POLICY = "restore-previous-release-keep-store";
 const V2_STORE_COMPATIBILITY = "backward-compatible-writes";
+// D29 (owner, 22 Nov 2026): an update offer is valid for 24 h by default and never more than 72 h.
+// The Mac signing tool, the trust policy builder and the Hub policy loader all use this one ceiling.
+const APPROVED_MAX_MANIFEST_LIFETIME_MS = 72 * 60 * 60 * 1000;
 const MAX_TARGET_HUBS = 100;
 const MAX_ARTIFACT_BYTES = 256 * 1024 * 1024;
 
@@ -92,7 +95,7 @@ function verifyReleaseManifest(envelope, policy, {
     || artifact.pathname === "/" || artifact.pathname.includes("\\") || artifact.pathname.split("/").some((part) => part === "." || part === "..")) return fail("ARTIFACT_URL_INVALID");
   if (!strictUtc(payload.releasedAt) || !strictUtc(payload.expiresAt)) return fail("MANIFEST_TIME_INVALID");
   const releasedAt = Date.parse(payload.releasedAt); const expiresAt = Date.parse(payload.expiresAt);
-  const maxLifetime = Number(policy?.maxManifestLifetimeMs || 7 * 24 * 60 * 60 * 1000);
+  const maxLifetime = Number(policy?.maxManifestLifetimeMs || APPROVED_MAX_MANIFEST_LIFETIME_MS);
   if (releasedAt > now || expiresAt <= now || expiresAt <= releasedAt || expiresAt - releasedAt > maxLifetime) return fail("MANIFEST_EXPIRED_OR_UNBOUNDED");
   if (payload.version === 2) {
     const v2 = verifyV2Fields(payload, { hubSerial });
@@ -173,4 +176,4 @@ function verifyArtifactDigest(bytes, expectedSha256) {
     && crypto.timingSafeEqual(crypto.createHash("sha256").update(bytes).digest(), Buffer.from(expectedSha256, "hex"));
 }
 
-module.exports = { PAYLOAD_KEYS, PAYLOAD_KEYS_V2, V2_ROLLBACK_POLICY, V2_STORE_COMPATIBILITY, MAX_TARGET_HUBS, MAX_ARTIFACT_BYTES, canonicalJson, strictUtc, compareVersions, verifyReleaseManifest, verifyArtifactDigest };
+module.exports = { PAYLOAD_KEYS, PAYLOAD_KEYS_V2, V2_ROLLBACK_POLICY, V2_STORE_COMPATIBILITY, APPROVED_MAX_MANIFEST_LIFETIME_MS, MAX_TARGET_HUBS, MAX_ARTIFACT_BYTES, canonicalJson, strictUtc, compareVersions, verifyReleaseManifest, verifyArtifactDigest };
