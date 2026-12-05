@@ -187,7 +187,7 @@ const [candidateDir, storePath, expectedVersion, minimumVersion] = process.argv.
     throw new Error("STORE_CORE_DATA_CHANGED_DURING_PREFLIGHT");
   }
   process.stdout.write(JSON.stringify({ ok: true, version: after.version }));
-})().catch(() => { process.stderr.write("STORE_PREFLIGHT_FAILED"); process.exitCode = 1; });
+})().catch((error) => { process.stderr.write(String(error && (error.code || error.message) || "FAILED").toUpperCase().replace(/[^A-Z0-9_]+/g, "_").slice(0, 60)); process.exitCode = 1; });
 `;
 
 // Proves the PREDECESSOR can read and re-persist a Store written by the
@@ -225,8 +225,31 @@ function missing(before, after, trail, out) {
   missing(before, after, "", lost);
   if (lost.length > 0) throw new Error("PREDECESSOR_WOULD_LOSE_DATA");
   process.stdout.write(JSON.stringify({ ok: true, version: Number(after.version) }));
-})().catch((error) => { process.stderr.write(String(error && error.message || "PREDECESSOR_LOAD_FAILED").slice(0, 80)); process.exitCode = 1; });
+})().catch((error) => { process.stderr.write(String(error && (error.code || error.message) || "PREDECESSOR_LOAD_FAILED").toUpperCase().replace(/[^A-Z0-9_]+/g, "_").slice(0, 60)); process.exitCode = 1; });
 `;
+
+// The Store reads (and must find) files that sit next to dinodia.json, above all the deletion security
+// ledger: once a Home has recorded a deletion, a Store opened WITHOUT its ledger refuses to load
+// (area_delete_ledger_missing). A disposable copy must therefore carry these companions too.
+const STORE_COMPANION_SUFFIXES = Object.freeze([".deletion-ledger.json", ".alive.json", ".initialized", ".restore-pending", ".previous"]);
+function copyStoreCompanions(storeFile, copyPath, owner = null) {
+  for (const suffix of STORE_COMPANION_SUFFIXES) {
+    const from = `${storeFile}${suffix}`;
+    const stat = fs.lstatSync(from, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024 * 1024) throw Object.assign(new Error("A Store companion file cannot be copied safely"), { code: "STORE_COMPANION_UNSAFE" });
+    const to = `${copyPath}${suffix}`;
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
+    if (owner) { fs.chownSync(to, owner.uid, owner.gid); fs.chmodSync(to, 0o600); }
+  }
+}
+function childFailureCode(prefix, result) {
+  const detail = String(result?.stderr || "").trim();
+  if (result?.error) return `${prefix}_SPAWN_FAILED`;
+  if (/^runuser:/m.test(detail)) return `${prefix}_RUNUSER_FAILED`;
+  const code = /^[A-Z0-9_]{1,60}$/.test(detail) ? detail : "FAILED";
+  return `${prefix}_${code}`.slice(0, 96);
+}
 
 function runAsOs(args, { scratch, runAsServiceUser, serviceUser, timeoutMs }) {
   return runAsServiceUser
@@ -252,16 +275,18 @@ function checkPredecessorLoadsStore({ previousReleasePath, storeFile, scratchRoo
   const copyPath = path.join(scratch, "dinodia.json");
   try {
     fs.copyFileSync(storeFile, copyPath, fs.constants.COPYFILE_EXCL);
+    let owner = null;
     if (runAsServiceUser) {
       const account = spawnSync("/usr/bin/id", ["-u", serviceUser], { encoding: "utf8", timeout: 2_000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
       const group = spawnSync("/usr/bin/id", ["-g", serviceUser], { encoding: "utf8", timeout: 2_000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
-      if (account.status !== 0 || group.status !== 0) return { ok: false };
-      const uid = Number(account.stdout.trim()); const gid = Number(group.stdout.trim());
-      fs.chownSync(scratch, uid, gid); fs.chmodSync(scratch, 0o700);
-      fs.chownSync(copyPath, uid, gid); fs.chmodSync(copyPath, 0o600);
+      if (account.status !== 0 || group.status !== 0) return { ok: false, code: "PREDECESSOR_ACCOUNT_UNAVAILABLE" };
+      owner = { uid: Number(account.stdout.trim()), gid: Number(group.stdout.trim()) };
+      fs.chownSync(scratch, owner.uid, owner.gid); fs.chmodSync(scratch, 0o700);
+      fs.chownSync(copyPath, owner.uid, owner.gid); fs.chmodSync(copyPath, 0o600);
     }
+    try { copyStoreCompanions(storeFile, copyPath, owner); } catch (error) { return { ok: false, code: error.code || "STORE_COMPANION_UNSAFE" }; }
     const result = runAsOs(["-e", PREDECESSOR_LOAD_SCRIPT, path.resolve(previousReleasePath), copyPath], { scratch, runAsServiceUser, serviceUser, timeoutMs });
-    if (result.error || result.status !== 0 || !/^\{"ok":true,"version":\d+\}$/.test(result.stdout || "")) return { ok: false };
+    if (result.error || result.status !== 0 || !/^\{"ok":true,"version":\d+\}$/.test(result.stdout || "")) return { ok: false, code: childFailureCode("PREDECESSOR_CHECK", result) };
     return { ok: true, version: JSON.parse(result.stdout).version };
   } finally { fs.rmSync(scratch, { recursive: true, force: true }); }
 }
@@ -293,14 +318,16 @@ function preflightStoreCopy(candidateDir, dataFile, payload, {
   const copyPath = path.join(scratch, "dinodia.json");
   try {
     if (sourceStat) fs.copyFileSync(dataFile, copyPath, fs.constants.COPYFILE_EXCL);
+    let owner = null;
     if (runAsServiceUser) {
       const account = spawnSync("/usr/bin/id", ["-u", serviceUser], { encoding: "utf8", timeout: 2_000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
       const group = spawnSync("/usr/bin/id", ["-g", serviceUser], { encoding: "utf8", timeout: 2_000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
-      if (account.status !== 0 || group.status !== 0) throw new Error("The OS service account is unavailable for store preflight");
-      const uid = Number(account.stdout.trim()); const gid = Number(group.stdout.trim());
-      fs.chownSync(scratch, uid, gid); fs.chmodSync(scratch, 0o700);
-      if (sourceStat) { fs.chownSync(copyPath, uid, gid); fs.chmodSync(copyPath, 0o600); }
+      if (account.status !== 0 || group.status !== 0) throw Object.assign(new Error("The OS service account is unavailable for store preflight"), { code: "STORE_PREFLIGHT_ACCOUNT_UNAVAILABLE" });
+      owner = { uid: Number(account.stdout.trim()), gid: Number(group.stdout.trim()) };
+      fs.chownSync(scratch, owner.uid, owner.gid); fs.chmodSync(scratch, 0o700);
+      if (sourceStat) { fs.chownSync(copyPath, owner.uid, owner.gid); fs.chmodSync(copyPath, 0o600); }
     }
+    if (sourceStat) copyStoreCompanions(dataFile, copyPath, owner);
     const args = ["-e", STORE_PREFLIGHT_SCRIPT, path.resolve(candidateDir), copyPath,
       String(payload.storeSchemaVersion), String(payload.minimumStoreSchemaVersion)];
     const result = runAsServiceUser
@@ -311,14 +338,14 @@ function preflightStoreCopy(candidateDir, dataFile, payload, {
       : spawnSync(process.execPath, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 64 * 1024,
         env: { PATH: process.env.PATH || "/usr/bin:/bin", HOME: scratch, LANG: "C" } });
     if (result.error || result.status !== 0 || !/^\{"ok":true,"version":\d+\}$/.test(result.stdout || "")) {
-      throw new Error("Candidate store-schema compatibility preflight failed");
+      throw Object.assign(new Error("Candidate store-schema compatibility preflight failed"), { code: childFailureCode("STORE_PREFLIGHT", result) });
     }
     if (previousReleasePath) {
       // The candidate has now persisted the copy. The predecessor must still read it
       // and lose nothing, otherwise the first OTA release could not be rolled back
       // without erasing household data.
       const back = checkPredecessorLoadsStore({ previousReleasePath, storeFile: copyPath, scratchRoot: path.join(scratch, "predecessor"), serviceUser, runAsServiceUser, timeoutMs });
-      if (back.ok !== true) throw new Error("The predecessor cannot safely read the candidate's Store: rollback would not preserve household data");
+      if (back.ok !== true) throw Object.assign(new Error("The predecessor cannot safely read the candidate's Store: rollback would not preserve household data"), { code: back.code || "PREDECESSOR_CHECK_FAILED" });
     }
     return JSON.parse(result.stdout);
   } finally {
