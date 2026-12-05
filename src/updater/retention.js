@@ -18,6 +18,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const RELEASE_NAME = /^native-v2-[a-f0-9]{24}$/;
+
+/** The canonical path of a root directory (a root reached through a symlinked parent still works). */
+function canonicalRoot(root) {
+  const resolved = path.resolve(root);
+  try { return fs.realpathSync(resolved); } catch { return resolved; }
+}
 const PREVIOUS_LINK = /^previous-\d{8}T\d{6}Z-\d+$/;
 
 function realDirectoryUnder(root, name) {
@@ -47,7 +53,7 @@ function linkTargetName(root, name) {
  * itself recorded a predecessor.
  */
 function installerRollbackTarget(releaseRoot, activeId) {
-  const root = path.resolve(releaseRoot);
+  const root = canonicalRoot(releaseRoot);
   let names = [];
   try { names = fs.readdirSync(root); } catch { return null; }
   for (const name of names.filter((entry) => PREVIOUS_LINK.test(entry)).sort().reverse()) {
@@ -61,25 +67,25 @@ function installerRollbackTarget(releaseRoot, activeId) {
  * Pure plan. `keep` are release ids that must survive (running, rollback target, staged candidate).
  * Returns the exact entries that would be removed; nothing is changed.
  */
-function planRetention({ releaseRoot, keep = [], updaterReleaseRoot = null, updaterKeep = [] }) {
-  const root = path.resolve(releaseRoot);
+function planRetention({ releaseRoot, keep = [], keepAllReleases = false, updaterReleaseRoot = null, updaterKeep = [] }) {
+  const root = canonicalRoot(releaseRoot);
   const protect = new Set(keep.filter((id) => RELEASE_NAME.test(String(id || ""))));
   const remove = [];
   let names = [];
   try { names = fs.readdirSync(root); } catch { names = []; }
   for (const name of names) {
     if (RELEASE_NAME.test(name)) {
-      if (!protect.has(name) && realDirectoryUnder(root, name)) remove.push({ kind: "release", path: path.join(root, name), name });
+      if (!keepAllReleases && !protect.has(name) && realDirectoryUnder(root, name)) remove.push({ kind: "release", path: path.join(root, name), name });
     } else if (PREVIOUS_LINK.test(name)) {
       const target = linkTargetName(root, name);
       // Only a symlink that points at a release we remove, or at nothing at all, is installer bookkeeping we may clear.
-      if (target && !target.outside && (!protect.has(target.name) || !realDirectoryUnder(root, target.name))) remove.push({ kind: "previous-link", path: path.join(root, name), name });
+      if (target && !target.outside && (keepAllReleases ? !realDirectoryUnder(root, target.name) : (!protect.has(target.name) || !realDirectoryUnder(root, target.name)))) remove.push({ kind: "previous-link", path: path.join(root, name), name });
     } else if (name.startsWith(".stage-") && realDirectoryUnder(root, name)) {
       remove.push({ kind: "stage", path: path.join(root, name), name });
     }
   }
   if (updaterReleaseRoot) {
-    const uroot = path.resolve(updaterReleaseRoot);
+    const uroot = canonicalRoot(updaterReleaseRoot);
     const ukeep = new Set(updaterKeep.filter((id) => RELEASE_NAME.test(String(id || ""))));
     let unames = [];
     try { unames = fs.readdirSync(uroot); } catch { unames = []; }

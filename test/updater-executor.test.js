@@ -790,6 +790,9 @@ test("free space is checked before staging: old managed software is pruned first
   const huge = 1e15;
   const f = fixture(t, { limits: { minimumExpandedEstimateBytes: huge, expandedBytes: huge } });
   const extra = path.join(f.releaseRoot, releaseId(70)); fs.mkdirSync(extra); fs.writeFileSync(path.join(extra, "BUILD.json"), "{}");
+  // A manually installed Hub: the installer's newest previous-* link names the rollback target (69).
+  const target = path.join(f.releaseRoot, releaseId(69)); fs.mkdirSync(target); fs.writeFileSync(path.join(target, "BUILD.json"), "{}");
+  fs.symlinkSync(target, path.join(f.releaseRoot, "previous-20261101T000000Z-69"));
   const id = releaseId(2);
   const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
   const result = await f.executor.execute(envelope);
@@ -799,12 +802,95 @@ test("free space is checked before staging: old managed software is pruned first
   assert.equal(f.activeBuild(), f.oldId, "the running release is untouched");
   assert.equal(fs.existsSync(extra), false, "unprotected old software was pruned to make room");
   assert.ok(fs.existsSync(f.oldRelease), "the running release is never pruned");
+  assert.ok(fs.existsSync(target), "the installer's rollback target is kept");
   assert.equal(f.state().usedAttemptIds.some((e) => (typeof e === "string" ? e : e.attemptId) === "attempt-00000001"), false, "the signed attempt was not consumed");
   // With room available the same signed attempt installs normally.
   const roomy = f.build();
   Object.assign(roomy.limits, { minimumExpandedEstimateBytes: 1, expandedBytes: 8 * 1024 * 1024 });
   assert.equal((await roomy.execute(envelope)).ok, true);
   assert.equal(f.activeBuild(), id);
+});
+
+// A manual install exactly as scripts/install-pi.sh does it: the old /opt/dinodia-os link is MOVED to
+// <releaseRoot>/previous-<timestamp>-<pid> (so it points at the release that was running) and a new link
+// points at the newly installed release. The root updater's own state file is not touched.
+function manualInstall(f, id, version, stamp = "20261206T120000Z-4242") {
+  const dir = path.join(f.releaseRoot, id);
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "BUILD.json"), JSON.stringify({ buildId: id, packageVersion: version, mode: "native-v2" }));
+  fs.writeFileSync(path.join(dir, "marker"), id);
+  fs.renameSync(f.currentLink, path.join(f.releaseRoot, `previous-${stamp}`));
+  fs.symlinkSync(dir, f.currentLink);
+  return dir;
+}
+const releaseDirs = (f) => fs.readdirSync(f.releaseRoot).filter((n) => /^native-v2-[a-f0-9]{24}$/.test(n)).sort();
+const lowSpace = (executor) => Object.assign(executor.limits, { minimumExpandedEstimateBytes: 1e15, expandedBytes: 1e15 });
+const roomy = (executor) => Object.assign(executor.limits, { minimumExpandedEstimateBytes: 1, expandedBytes: 8 * 1024 * 1024 });
+
+test("RETENTION after OTA then MANUAL INSTALL: with stale updater predecessor state and low space, the running release and the installer's real rollback target survive", async (t) => {
+  const f = fixture(t);
+  const A = f.oldId, B = releaseId(2), C = releaseId(5), D = releaseId(6);
+  // 1. A successful OTA A -> B. The updater records A as B's rollback target.
+  assert.equal((await f.executor.execute(f.envelope(B, "4.1.0", "attempt-00000001", f.artifactFor(B), { sequence: 1 }))).ok, true);
+  assert.deepEqual(releaseDirs(f), [A, B].sort());
+  assert.equal(f.state().previousBuildId, A);
+  // 2. The owner then installs C by hand. The updater's state still says "previous = A" (stale).
+  manualInstall(f, C, "4.1.5");
+  const restarted = f.build();
+  assert.equal(f.activeBuild(), C);
+  assert.equal(f.state().previousBuildId, A, "precondition: the updater's recorded predecessor is stale");
+  // 3. A new OTA offer arrives while free space is short: prune first, then defer.
+  lowSpace(restarted);
+  const envelopeD = f.envelope(D, "4.2.0", "attempt-00000002", f.artifactFor(D), { sequence: 2 });
+  const deferred = await restarted.execute(envelopeD);
+  assert.deepEqual([deferred.ok, deferred.deferred, deferred.reason], [true, true, "insufficient_space"]);
+  assert.equal(f.activeBuild(), C, "the running release is untouched");
+  assert.ok(fs.existsSync(path.join(f.releaseRoot, C)), "the running release C survives");
+  assert.ok(fs.existsSync(path.join(f.releaseRoot, B)), "C's ACTUAL immediate rollback target B (the installer's previous link) survives");
+  assert.equal(fs.existsSync(path.join(f.releaseRoot, A)), false, "the stale recorded predecessor A is the one pruned");
+  assert.equal(fs.realpathSync(path.join(f.releaseRoot, "previous-20261206T120000Z-4242")), fs.realpathSync(path.join(f.releaseRoot, B)), "the installer rollback link still resolves");
+  // 4. With room the same signed attempt installs; afterwards only D and its predecessor C remain.
+  roomy(restarted);
+  assert.equal((await restarted.execute(envelopeD)).ok, true);
+  assert.deepEqual(releaseDirs(f), [C, D].sort(), "running D + its immediate predecessor C");
+  assert.equal(fs.existsSync(path.join(f.releaseRoot, "previous-20261206T120000Z-4242")), false, "the installer link to the removed B is cleared");
+  // 5. Rollback still returns to C under low space (the failed candidate is removed, C is kept).
+  const E = releaseId(7);
+  f.config.unhealthy.add(E);
+  const rejected = await restarted.execute(f.envelope(E, "4.3.0", "attempt-00000003", f.artifactFor(E), { sequence: 3 }));
+  assert.equal(rejected.status.phase, "rolled_back");
+  assert.equal(f.activeBuild(), D);
+  lowSpace(restarted);
+  const F = releaseId(8);
+  const again = await restarted.execute(f.envelope(F, "4.4.0", "attempt-00000004", f.artifactFor(F), { sequence: 4 }));
+  assert.equal(again.deferred, true);
+  assert.deepEqual(releaseDirs(f), [C, D].sort(), "after a rolled-back attempt, a low-space prune still keeps D's real rollback target C");
+  const store = f.readStore();
+  for (const tag of f.writes) assert.ok(store.revocations.includes(tag), "the live household Store kept every write");
+});
+
+test("RETENTION after a ROLLED-BACK attempt: low space never prunes the committed predecessor even though the attempt overwrote previousBuildId", async (t) => {
+  const f = fixture(t, { unhealthy: [releaseId(3)] });
+  const A = f.oldId, B = releaseId(2), C = releaseId(3), D = releaseId(4);
+  assert.equal((await f.executor.execute(f.envelope(B, "4.1.0", "attempt-00000001", f.artifactFor(B), { sequence: 1 }))).ok, true);
+  const junk = path.join(f.releaseRoot, releaseId(70)); fs.mkdirSync(junk); fs.writeFileSync(path.join(junk, "BUILD.json"), "{}");
+  const rejected = await f.executor.execute(f.envelope(C, "4.2.0", "attempt-00000002", f.artifactFor(C), { sequence: 2 }));
+  assert.equal(rejected.status.phase, "rolled_back");
+  assert.equal(f.state().previousBuildId, B, "precondition: the failed attempt overwrote previousBuildId with the running release");
+  lowSpace(f.executor);
+  const deferred = await f.executor.execute(f.envelope(D, "4.3.0", "attempt-00000003", f.artifactFor(D), { sequence: 3 }));
+  assert.equal(deferred.deferred, true);
+  assert.deepEqual(releaseDirs(f), [A, B].sort(), "running B and its committed rollback target A survive; only unmanaged-by-retention junk is pruned");
+});
+
+test("RETENTION when the rollback target cannot be identified: no release directory is pruned, even under low space", async (t) => {
+  const f = fixture(t);
+  const other = path.join(f.releaseRoot, releaseId(70)); fs.mkdirSync(other); fs.writeFileSync(path.join(other, "BUILD.json"), "{}");
+  lowSpace(f.executor);
+  const id = releaseId(2);
+  const deferred = await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }));
+  assert.equal(deferred.deferred, true);
+  assert.ok(fs.existsSync(other) && fs.existsSync(f.oldRelease), "with no recorded or installer predecessor, nothing that might be the rollback target is deleted");
 });
 
 test("interrupted staging is cleaned up on restart without touching the running release or its rollback target", async (t) => {

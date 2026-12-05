@@ -1,7 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
-const { planRetention, applyRetention, installerRollbackTarget } = require("./retention");
+const { planRetention, applyRetention, installerRollbackTarget, RELEASE_NAME: RELEASE_ID } = require("./retention");
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -679,11 +679,30 @@ class NativeReleaseExecutor {
     return { ok: true, blocked: false };
   }
 
-  /** The release a failed update would return to: the updater's recorded predecessor, else the installer's newest one. */
+  /**
+   * The running release's ACTUAL immediate rollback target, for retention only.
+   *  1. The predecessor the updater recorded when it COMMITTED the running release
+   *     (`retainedRollback`, written only on commit and bound to that release id). It is ignored once
+   *     anything else is running, for example after a manual install.
+   *  2. Otherwise the manual installer's newest previous-* link (install-pi.sh moves the old
+   *     /opt/dinodia-os link there, so it names the release that was running before it).
+   *  3. Otherwise unknown (null): callers must then keep every release directory.
+   * `previousBuildId` is NOT used: each attempt overwrites it at maintenance (after a rollback it names
+   * the running release), and a manual install leaves it stale.
+   */
   #rollbackTargetId(activeId) {
-    const recorded = this.state.previousBuildId;
-    if (recorded && recorded !== activeId && fs.existsSync(path.join(this.releaseRoot, recorded))) return recorded;
+    const recorded = this.state.retainedRollback;
+    if (recorded && recorded.activeReleaseId === activeId && RELEASE_ID.test(String(recorded.rollbackReleaseId || ""))
+      && recorded.rollbackReleaseId !== activeId && this.#isReleaseDir(recorded.rollbackReleaseId)) return recorded.rollbackReleaseId;
     return installerRollbackTarget(this.releaseRoot, activeId);
+  }
+
+  #isReleaseDir(id) {
+    try {
+      const target = path.join(this.releaseRoot, id);
+      const info = fs.lstatSync(target);
+      return info.isDirectory() && !info.isSymbolicLink();
+    } catch { return false; }
   }
 
   /**
@@ -696,12 +715,14 @@ class NativeReleaseExecutor {
       const active = this.#activeTarget();
       if (!active || active.kind !== "symlink") return []; // legacy/unknown layout: never prune
       const activeId = path.basename(active.resolved);
-      const keep = [activeId, this.#rollbackTargetId(activeId), this.state.staged?.releaseId, ...extraKeep].filter(Boolean);
+      const rollbackId = this.#rollbackTargetId(activeId);
+      const keep = [activeId, rollbackId, this.state.staged?.releaseId, ...extraKeep].filter(Boolean);
       let updaterKeep = [];
       if (this.updaterReleaseRoot && this.updaterCurrentLink) {
         try { updaterKeep = [path.basename(fs.realpathSync(this.updaterCurrentLink))]; } catch { updaterKeep = []; }
       }
-      const plan = planRetention({ releaseRoot: this.releaseRoot, keep,
+      // Never guess: if the rollback target cannot be identified, no release directory is removed.
+      const plan = planRetention({ releaseRoot: this.releaseRoot, keep, keepAllReleases: !rollbackId,
         updaterReleaseRoot: updaterKeep.length ? this.updaterReleaseRoot : null, updaterKeep: [...updaterKeep, ...keep] });
       const removed = applyRetention(plan);
       this.#pruneDownloads(keepDownloadDigest);
@@ -957,6 +978,7 @@ class NativeReleaseExecutor {
       const replayLedger = [...this.state.usedAttemptIds.filter((entry) => typeof entry === "string" || Date.parse(entry.expiresAt) > this.now()),
         { attemptId, expiresAt: payload.expiresAt }];
       this.#saveState({ phase: "active", activeRelease, usedAttemptIds: replayLedger, previousTarget: previous, previousBuildId, manualRecovery: false,
+        retainedRollback: { activeReleaseId: payload.releaseId, rollbackReleaseId: previousBuildId },
         lastAttempt: this.#attempt(attempt, "active", { result: "activated" }) });
       this.#retireOldBackups([storeBackup.target].filter(Boolean));
       this.#pruneReleases();

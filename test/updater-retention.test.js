@@ -58,3 +58,23 @@ test("planning changes nothing; applying re-checks each entry", (t) => {
   assert.deepEqual(applyRetention(plan), [], "a swapped entry is not removed");
   assert.ok(fs.lstatSync(path.join(releases, id(1))).isSymbolicLink());
 });
+
+test("keepAllReleases: when the rollback target is unknown no release directory or valid installer link is removed; dangling links, stages and old updater copies still are", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "dinodia-retention-keepall-"));
+  try {
+    const releases = path.join(root, "releases"); const updater = path.join(root, "updater");
+    fs.mkdirSync(releases); fs.mkdirSync(updater);
+    const id = (n) => `native-v2-${String(n).padStart(24, "0")}`;
+    for (const n of [1, 2, 3]) fs.mkdirSync(path.join(releases, id(n)));
+    fs.symlinkSync(path.join(releases, id(2)), path.join(releases, "previous-20261201T000000Z-2"));
+    fs.symlinkSync(path.join(releases, id(9)), path.join(releases, "previous-20261202T000000Z-9")); // dangling
+    fs.mkdirSync(path.join(releases, ".stage-x"));
+    for (const n of [1, 3]) fs.mkdirSync(path.join(updater, id(n)));
+    const plan = planRetention({ releaseRoot: releases, keep: [id(1)], keepAllReleases: true, updaterReleaseRoot: updater, updaterKeep: [id(3)] });
+    const removed = plan.remove.map((e) => `${e.kind}:${e.name}`).sort();
+    assert.deepEqual(removed, ["previous-link:previous-20261202T000000Z-9", "stage:.stage-x", `updater-release:${id(1)}`].sort());
+    applyRetention(plan);
+    for (const n of [1, 2, 3]) assert.ok(fs.existsSync(path.join(releases, id(n))));
+    assert.ok(fs.existsSync(path.join(releases, "previous-20261201T000000Z-2")));
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
