@@ -380,7 +380,8 @@ test("hostile or broken origins are rejected: ignored ranges restart, bad ranges
     f.executor.policy.minimumFreeBytes = Number.MAX_SAFE_INTEGER / 4;
     const id = releaseId(2);
     const envelope = f.envelope(id, "4.1.0", "attempt-b0000007", f.artifactFor(id), { sequence: 1 });
-    assert.equal((await f.executor.execute(envelope)).code, "INSUFFICIENT_UPDATE_SPACE");
+    const result = await f.executor.execute(envelope);
+    assert.deepEqual([result.ok, result.deferred, result.reason], [true, true, "insufficient_space"], "too little room defers (retention decision) instead of failing the signed attempt");
     assert.equal(f.origin.requests.length, 0);
   });
 });
@@ -695,7 +696,7 @@ test("status always reports a phase from the existing Hub/Platform contract", as
   assert.equal(JSON.stringify(result.status).includes("http"), false, "no URL or path leaks into status");
 });
 
-test("disk stays bounded: old releases are pruned after a commit, but never the active, previous, staged or recovery trees", async (t) => {
+test("disk stays bounded: after a commit only the running release and its predecessor remain; unknown entries are never touched", async (t) => {
   const f = fixture(t);
   const sealed = (id, age) => {
     const dir = path.join(f.releaseRoot, id);
@@ -715,8 +716,8 @@ test("disk stays bounded: old releases are pruned after a commit, but never the 
   const left = fs.readdirSync(f.releaseRoot).sort();
   assert.ok(left.includes(id), "active kept");
   assert.ok(left.includes(f.oldId), "predecessor kept");
-  assert.ok(left.includes(releaseId(93)), "the newest extra recovery point is kept");
-  for (const gone of [releaseId(90), releaseId(91), releaseId(92)]) assert.equal(left.includes(gone), false, `${gone} pruned`);
+  // Owner retention decision (4 Dec 2026): running release + ONE previous release only.
+  for (const gone of [releaseId(90), releaseId(91), releaseId(92), releaseId(93)]) assert.equal(left.includes(gone), false, `${gone} pruned`);
   assert.equal(left.includes(".stage-leftover"), false, "leftover staging removed");
   assert.ok(left.includes("not-a-release"), "unknown directories are never touched");
 });
@@ -748,4 +749,77 @@ test("D29 window 01:00–04:00 Europe/London: a staged release activates only in
       assert.equal(f.origin.requests.length, 1, "downloaded once, staged, then activated");
     });
   }
+});
+
+test("RETENTION ACCEPTANCE: two sequential upgrades leave only the running release and its immediate predecessor, and rollback still works", async (t) => {
+  const f = fixture(t, { unhealthy: [releaseId(4)] });
+  // A manually installed Hub: older releases, installer previous-* symlinks and a legacy previous-* directory.
+  const legacy = path.join(f.releaseRoot, "previous-20260101T000000Z-1");
+  fs.mkdirSync(legacy); fs.writeFileSync(path.join(legacy, "keep"), "legacy tree is not managed software");
+  for (const n of [80, 81]) { const dir = path.join(f.releaseRoot, releaseId(n)); fs.mkdirSync(dir); fs.writeFileSync(path.join(dir, "BUILD.json"), "{}"); }
+  fs.symlinkSync(path.join(f.releaseRoot, releaseId(80)), path.join(f.releaseRoot, "previous-20261101T000000Z-80"));
+  fs.symlinkSync(path.join(f.releaseRoot, releaseId(81)), path.join(f.releaseRoot, "previous-20261102T000000Z-81"));
+  const storeBefore = fs.readFileSync(f.dataFile, "utf8");
+  const envBefore = fs.readFileSync(path.join(f.root, "production.env"), "utf8");
+  const second = releaseId(2), third = releaseId(3);
+  assert.equal((await f.executor.execute(f.envelope(second, "4.1.0", "attempt-00000001", f.artifactFor(second), { sequence: 1 }))).ok, true);
+  let left = fs.readdirSync(f.releaseRoot).filter((n) => !n.startsWith("."));
+  assert.deepEqual(left.filter((n) => /^native-v2-/.test(n)).sort(), [f.oldId, second].sort(), "after upgrade 1: running + the release it replaced");
+  assert.equal(left.includes("previous-20261101T000000Z-80") || left.includes("previous-20261102T000000Z-81"), false, "installer links to removed releases are cleared");
+  assert.ok(left.includes("previous-20260101T000000Z-1"), "a legacy previous-* directory is never touched");
+  assert.equal((await f.executor.execute(f.envelope(third, "4.2.0", "attempt-00000002", f.artifactFor(third), { sequence: 2 }))).ok, true);
+  left = fs.readdirSync(f.releaseRoot).filter((n) => /^native-v2-/.test(n)).sort();
+  assert.deepEqual(left, [second, third].sort(), "after upgrade 2: only the running release and its immediate predecessor");
+  assert.equal(fs.existsSync(path.join(f.releaseRoot, ".downloads")) ? fs.readdirSync(path.join(f.releaseRoot, ".downloads")).length : 0, 0, "no temporary packages remain");
+  // Rollback still works with the pruned layout: an unhealthy fourth release returns to the third.
+  const bad = releaseId(4);
+  const rejected = await f.executor.execute(f.envelope(bad, "4.3.0", "attempt-00000003", f.artifactFor(bad), { sequence: 3 }));
+  assert.equal(rejected.status.phase, "rolled_back");
+  assert.equal(f.activeBuild(), third);
+  left = fs.readdirSync(f.releaseRoot).filter((n) => /^native-v2-/.test(n)).sort();
+  assert.deepEqual(left, [second, third].sort(), "the failed, burned candidate is removed after the confirmed rollback; the rollback target stays");
+  // Household data, identity and configuration are never pruned; the Store kept every live write.
+  const store = f.readStore();
+  for (const tag of f.writes) assert.ok(store.revocations.includes(tag));
+  assert.ok(fs.existsSync(f.dataFile) && storeBefore.length > 0, "the Store file is never pruned");
+  assert.equal(fs.readFileSync(path.join(f.root, "production.env"), "utf8"), envBefore);
+  assert.ok(fs.existsSync(f.state().storeBackup?.target ?? f.dataFile));
+});
+
+test("free space is checked before staging: old managed software is pruned first, and if there is still no room the update defers without using the attempt", async (t) => {
+  const huge = 1e15;
+  const f = fixture(t, { limits: { minimumExpandedEstimateBytes: huge, expandedBytes: huge } });
+  const extra = path.join(f.releaseRoot, releaseId(70)); fs.mkdirSync(extra); fs.writeFileSync(path.join(extra, "BUILD.json"), "{}");
+  const id = releaseId(2);
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
+  const result = await f.executor.execute(envelope);
+  assert.deepEqual([result.ok, result.deferred, result.reason], [true, true, "insufficient_space"]);
+  assert.equal(f.origin.requests.length, 0, "nothing was downloaded");
+  assert.equal(result.status.lastAttempt.result, "deferred_insufficient_space");
+  assert.equal(f.activeBuild(), f.oldId, "the running release is untouched");
+  assert.equal(fs.existsSync(extra), false, "unprotected old software was pruned to make room");
+  assert.ok(fs.existsSync(f.oldRelease), "the running release is never pruned");
+  assert.equal(f.state().usedAttemptIds.some((e) => (typeof e === "string" ? e : e.attemptId) === "attempt-00000001"), false, "the signed attempt was not consumed");
+  // With room available the same signed attempt installs normally.
+  const roomy = f.build();
+  Object.assign(roomy.limits, { minimumExpandedEstimateBytes: 1, expandedBytes: 8 * 1024 * 1024 });
+  assert.equal((await roomy.execute(envelope)).ok, true);
+  assert.equal(f.activeBuild(), id);
+});
+
+test("interrupted staging is cleaned up on restart without touching the running release or its rollback target", async (t) => {
+  const f = fixture(t);
+  const id = releaseId(2);
+  assert.equal((await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }))).ok, true);
+  // Simulate power loss in the middle of staging the next release.
+  fs.mkdirSync(path.join(f.releaseRoot, `.stage-${releaseId(3)}-abc`), { recursive: true });
+  fs.writeFileSync(path.join(f.releaseRoot, `.stage-${releaseId(3)}-abc`, "partial"), "x");
+  const state = f.state(); state.phase = "verifying"; state.lastAttempt = { attemptId: "attempt-00000002", releaseId: releaseId(3), phase: "verifying" };
+  fs.writeFileSync(f.statePath, JSON.stringify(state));
+  const restarted = f.build();
+  assert.equal((await restarted.recoverInterruptedAttempt()).recovered, true);
+  const left = fs.readdirSync(f.releaseRoot);
+  assert.equal(left.some((n) => n.startsWith(".stage-")), false, "abandoned staging removed");
+  assert.ok(left.includes(id) && left.includes(f.oldId), "running release and rollback target kept");
+  assert.equal(f.activeBuild(), id);
 });

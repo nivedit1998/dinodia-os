@@ -24,7 +24,7 @@ install -d -o root -g root -m 0755 \
   "$old_updater/src/updater" "$old_updater/src/automations" "$old_os" \
   /usr/lib/dinodia-os-updater /etc/dinodia-os /etc/systemd/system /var/lib/dinodia-os \
   /var/lib/dinodia-os-updater "$state_dir"
-cp "$repo_root/src/updater/service.js" "$repo_root/src/updater/executor.js" "$repo_root/src/updater/releaseManifest.js" "$repo_root/src/updater/rolloutPolicy.js" "$source_dir/src/updater/"
+cp "$repo_root/src/updater/service.js" "$repo_root/src/updater/executor.js" "$repo_root/src/updater/releaseManifest.js" "$repo_root/src/updater/rolloutPolicy.js" "$repo_root/src/updater/retention.js" "$source_dir/src/updater/"
 cp "$repo_root/src/automations/constants.js" "$source_dir/src/automations/"
 cp "$repo_root/systemd/dinodia-os-updater.service" "$source_dir/systemd/"
 cp "$repo_root/systemd/dinodia-updater-policy.disabled.json" "$source_dir/systemd/"

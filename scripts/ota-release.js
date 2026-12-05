@@ -179,7 +179,7 @@ function parseArgs(argv) {
     const arg = rest[index];
     if (!arg.startsWith("--")) { options._.push(arg); continue; }
     const key = arg.slice(2);
-    if (["execute", "allow-dirty", "allow-unverified-modules", "json"].includes(key)) { options[key] = true; continue; }
+    if (["execute", "allow-dirty", "allow-unverified-modules", "json", "external-approved"].includes(key)) { options[key] = true; continue; }
     const value = rest[index + 1];
     if (value === undefined || value.startsWith("--")) fail(`--${key} needs a value`);
     index += 1;
@@ -277,46 +277,92 @@ function prepare(options) {
 }
 
 function externalSign(command, bytes) {
-  const [binary, ...args] = command.split(" ").filter(Boolean);
-  const result = spawnSync(binary, args, { input: bytes, encoding: "utf8", timeout: 120_000, maxBuffer: 4096, env: { PATH: process.env.PATH, LANG: "C" } });
+  // `external:["/abs/path/prog","arg",...]` (JSON, safe for paths with spaces) or a plain space-separated command.
+  let parts;
+  if (command.startsWith("[")) {
+    try { parts = JSON.parse(command); } catch { fail("--signer external:[...] must be a JSON array of strings"); }
+    if (!Array.isArray(parts) || !parts.length || parts.some((part) => typeof part !== "string")) fail("--signer external:[...] must be a JSON array of strings");
+  } else parts = command.split(" ").filter(Boolean);
+  const [binary, ...args] = parts;
+  // stdin carries the exact canonical bytes; stdout is the signature only; the token's PIN and touch
+  // prompts use the terminal directly, so stderr is passed through to the operator.
+  const result = spawnSync(binary, args, { input: bytes, stdio: ["pipe", "pipe", "inherit"], encoding: "utf8", timeout: 180_000, maxBuffer: 4096,
+    env: { PATH: process.env.PATH, LANG: "C", HOME: process.env.HOME || "" } });
   if (result.error || result.status !== 0) fail("the external signer failed or was cancelled");
-  return result.stdout.trim();
+  const signature = String(result.stdout || "").trim();
+  if (!/^[A-Za-z0-9_-]{86}$/.test(signature)) fail("the external signer did not return one raw 64-byte Ed25519 signature (base64url)");
+  return signature;
 }
 
 function sign(options) {
   const outDir = path.resolve(need(options, "out"));
-  const record = readJson(need(options, "release-record"));
-  if (record.modulesVerified !== true && !String(options["key-id"] || "").startsWith(TEST_KEY_PREFIX)) fail("this release was prepared from a node_modules tree that does not match package-lock.json; only TEST keys may sign it");
-  const hubs = options.hub || fail("--hub SERIAL is required (explicit allowlist; no wildcard cohorts in the first release)");
+  const attemptId = need(options, "attempt-id");
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$/.test(attemptId)) fail("--attempt-id must be 1-96 letters, digits, dot, dash or underscore");
+  const draftPath = path.join(outDir, `draft.${attemptId}.json`);
   const keyId = need(options, "key-id");
   const signer = need(options, "signer");
   const publicKey = loadPublicKey(need(options, "public-key"));
-  const hours = Number(options["expires-in-hours"] || 24);
-  if (!(hours > 0 && hours <= 72)) fail("--expires-in-hours must be between 0 and 72");
-  if (hubs.length !== 1) fail("the pilot targets exactly one Hub: pass --hub once (D29)");
-  const windowSpec = options.window || DEFAULT_WINDOW;
-  const window = windowSpec === "none" ? null : (() => {
-    const match = /^([A-Za-z_]+(?:\/[A-Za-z_+-]+)*)@(\d{2}):(\d{2})-(\d{2}):(\d{2})$/.exec(windowSpec);
-    if (!match) fail("--window must look like Europe/London@01:00-04:00 or none");
-    return { timeZone: match[1], startMinute: Number(match[2]) * 60 + Number(match[3]), endMinute: Number(match[4]) * 60 + Number(match[5]) };
-  })();
-  const now = Date.now();
-  const iso = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
-  const base = need(options, "artifact-base-url").replace(/\/$/, "");
-  const attemptId = need(options, "attempt-id");
-  const payload = {
-    version: 2, releaseId: record.releaseId, releaseVersion: record.releaseVersion, channel: "stable", targetArch: "aarch64",
-    minimumApiVersion: 2, apiVersion: 2, minimumStoreSchemaVersion: record.storeSchemaVersion, storeSchemaVersion: record.storeSchemaVersion,
-    artifactUrl: `${base}/${record.artifactSha256}.tar.gz`, artifactSha256: record.artifactSha256, artifactSize: record.artifactSize,
-    signingKeyId: keyId, releasedAt: iso(now - 60_000), expiresAt: iso(now + hours * 3600_000),
-    rollbackPolicy: V2_ROLLBACK_POLICY, attemptId,
-    sequence: record.sequence, sourceCommit: record.sourceCommit, targetHubSerials: hubs,
-    minimumPredecessorVersion: need(options, "predecessor-min"), maximumPredecessorVersion: need(options, "predecessor-max"),
-    storeWriteCompatibility: V2_STORE_COMPATIBILITY,
-    activation: { notBefore: options["not-before"] || iso(now), jitterSeconds: Number(options["jitter-seconds"] || 0), window },
-  };
   if (!keyId.startsWith(TEST_KEY_PREFIX) && !options["external-approved"] && signer.startsWith("file:")) fail("a file-based signer is allowed only for TEST- keys; production signing must use an external/hardware signer");
+  let payload;
+  if (!options.execute) {
+    // DRY RUN: build the exact payload once and freeze it as a draft. The approver reviews this
+    // summary; --execute later signs THESE bytes (never a re-built payload with new timestamps).
+    const record = readJson(need(options, "release-record"));
+    if (record.modulesVerified !== true && !keyId.startsWith(TEST_KEY_PREFIX)) fail("this release was prepared from a node_modules tree that does not match package-lock.json; only TEST keys may sign it");
+    const hubs = options.hub || fail("--hub SERIAL is required (explicit allowlist; no wildcard cohorts)");
+    if (new Set(hubs).size !== hubs.length) fail("each --hub may appear once");
+    // A wave of more than one Hub needs the approver to state its exact size (D29 pilot: one Hub).
+    const approvedWave = options["approve-wave-size"] === undefined ? 1 : Number(options["approve-wave-size"]);
+    if (!Number.isSafeInteger(approvedWave) || approvedWave < 1 || approvedWave > 100) fail("--approve-wave-size must be 1-100");
+    if (hubs.length !== approvedWave) fail(`this wave lists ${hubs.length} Hub(s); pass --approve-wave-size ${hubs.length} to confirm (the D29 pilot targets exactly one Hub)`);
+    const hours = Number(options["expires-in-hours"] || 24);
+    if (!(hours > 0 && hours <= 72)) fail("--expires-in-hours must be between 0 and 72");
+    const windowSpec = options.window || DEFAULT_WINDOW;
+    const window = windowSpec === "none" ? null : (() => {
+      const match = /^([A-Za-z_]+(?:\/[A-Za-z_+-]+)*)@(\d{2}):(\d{2})-(\d{2}):(\d{2})$/.exec(windowSpec);
+      if (!match) fail("--window must look like Europe/London@01:00-04:00 or none");
+      return { timeZone: match[1], startMinute: Number(match[2]) * 60 + Number(match[3]), endMinute: Number(match[4]) * 60 + Number(match[5]) };
+    })();
+    const now = Date.now();
+    const iso = (ms) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
+    const base = need(options, "artifact-base-url").replace(/\/$/, "");
+    payload = {
+      version: 2, releaseId: record.releaseId, releaseVersion: record.releaseVersion, channel: "stable", targetArch: "aarch64",
+      minimumApiVersion: 2, apiVersion: 2, minimumStoreSchemaVersion: record.storeSchemaVersion, storeSchemaVersion: record.storeSchemaVersion,
+      artifactUrl: `${base}/${record.artifactSha256}.tar.gz`, artifactSha256: record.artifactSha256, artifactSize: record.artifactSize,
+      signingKeyId: keyId, releasedAt: iso(now - 60_000), expiresAt: iso(now + hours * 3600_000),
+      rollbackPolicy: V2_ROLLBACK_POLICY, attemptId,
+      sequence: record.sequence, sourceCommit: record.sourceCommit, targetHubSerials: hubs,
+      minimumPredecessorVersion: need(options, "predecessor-min"), maximumPredecessorVersion: need(options, "predecessor-max"),
+      storeWriteCompatibility: V2_STORE_COMPATIBILITY,
+      activation: { notBefore: options["not-before"] || iso(now), jitterSeconds: Number(options["jitter-seconds"] || 0), window },
+    };
+    // Re-running the dry run for the same attempt shows the frozen draft again, but only if nothing
+    // except its timestamps would change; any other difference needs a new attempt id.
+    if (fs.existsSync(draftPath)) {
+      const existing = readJson(draftPath);
+      const strip = (value) => canonicalJson({ ...value, releasedAt: null, expiresAt: null, activation: { ...value.activation, notBefore: null } });
+      if (strip(existing) !== strip(payload)) fail(`a different draft already exists for attempt ${attemptId}; use a new --attempt-id`);
+      payload = existing;
+    } else writeNew(draftPath, `${JSON.stringify(payload, null, 2)}\n`);
+  } else {
+    try { payload = readJson(draftPath); } catch { fail(`no reviewed draft at ${draftPath}: run the same sign command WITHOUT --execute first`); }
+    if (payload.signingKeyId !== keyId) fail("--key-id differs from the reviewed draft");
+    if (Date.parse(payload.expiresAt) - Date.now() < 60 * 60 * 1000) fail("the reviewed draft expires within an hour; prepare a new attempt id and review it again");
+  }
   const canonical = Buffer.from(canonicalJson(payload), "utf8");
+  const manifestDigest = sha256(canonical);
+  const window = payload.activation?.window;
+  const hhmm = (minutes) => `${String(Math.floor(minutes / 60) % 24).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  // What the approver must see before anything is signed: exact Hubs, release and window.
+  const approvalSummary = {
+    targetHubs: payload.targetHubSerials, waveSize: payload.targetHubSerials.length, releaseId: payload.releaseId, releaseVersion: payload.releaseVersion, sequence: payload.sequence,
+    sourceCommit: payload.sourceCommit, artifactSha256: payload.artifactSha256, artifactSize: payload.artifactSize,
+    installWindow: window ? `${window.timeZone} ${hhmm(window.startMinute)}-${hhmm(window.endMinute)}` : "ANY TIME (no window)",
+    notBefore: payload.activation.notBefore, offerValidUntil: payload.expiresAt, signingKeyId: keyId, manifestDigest,
+  };
+  if (!options.execute) return { dryRun: true, draft: draftPath, approvalSummary, next: "re-run the same command with --execute --confirm-manifest-digest <manifestDigest above>; touch the token when asked" };
+  if (options["confirm-manifest-digest"] !== manifestDigest) fail("--confirm-manifest-digest must equal the manifestDigest shown by the dry run (a manifest is signed only after its exact Hubs, release and window were shown)");
   let signature;
   if (signer.startsWith("file:")) {
     const privateKey = crypto.createPrivateKey(fs.readFileSync(signer.slice(5), "utf8"));
@@ -325,17 +371,8 @@ function sign(options) {
   else fail("--signer must be file:PATH (test keys) or external:COMMAND");
   if (!crypto.verify(null, canonical, publicKey, Buffer.from(signature, "base64url"))) fail("the produced signature does not verify against the stated public key");
   const manifest = { payload, signature };
-  const manifestDigest = sha256(canonical);
-  // What the approver must see before anything is written: exact Hub, release and window.
-  const approvalSummary = {
-    targetHub: hubs[0], releaseId: payload.releaseId, releaseVersion: payload.releaseVersion, sequence: payload.sequence, sourceCommit: payload.sourceCommit,
-    artifactSha256: payload.artifactSha256, artifactSize: payload.artifactSize, installWindow: window ? `${windowSpec}` : "ANY TIME (no window)",
-    notBefore: payload.activation.notBefore, offerValidUntil: payload.expiresAt, validityHours: hours, signingKeyId: keyId, manifestDigest,
-  };
-  if (!options.execute) return { dryRun: true, approvalSummary, payload, next: "re-run with --execute --confirm-manifest-digest <manifestDigest above> after reviewing approvalSummary" };
-  if (options["confirm-manifest-digest"] !== manifestDigest) fail("--confirm-manifest-digest must equal the manifestDigest shown by the dry run (a manifest is signed only after its exact Hub, release and window were shown)");
   writeNew(path.join(outDir, `manifest.${attemptId}.json`), `${JSON.stringify(manifest, null, 2)}\n`);
-  ledgerAppend(outDir, { event: "SIGNED", releaseId: record.releaseId, attemptId, manifestDigest, signingKeyId: keyId, targetHubSerials: hubs, testKey: keyId.startsWith(TEST_KEY_PREFIX) });
+  ledgerAppend(outDir, { event: "SIGNED", releaseId: payload.releaseId, attemptId, manifestDigest, signingKeyId: keyId, targetHubSerials: payload.targetHubSerials, testKey: keyId.startsWith(TEST_KEY_PREFIX) });
   return { manifestPath: path.join(outDir, `manifest.${attemptId}.json`), manifestDigest, approvalSummary };
 }
 

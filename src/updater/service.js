@@ -376,6 +376,7 @@ async function main() {
   const dataFile = path.join(dataDir, "dinodia.json");
   const executor = new NativeReleaseExecutor({
     policy, releaseRoot: RELEASE_ROOT, currentLink: CURRENT_LINK, statePath: STATE_PATH, envPath: ENV_PATH, dataFile,
+    updaterReleaseRoot: "/usr/lib/dinodia-os-updater/releases", updaterCurrentLink: "/usr/lib/dinodia-os-updater/current",
     serviceUser: "dinodia",
     preflight: (candidateDir, payload, context = {}) => preflightCandidate(candidateDir, payload, { previousReleasePath: context.previousReleasePath }),
     storePreflight: (candidateDir, payload, context = {}) => preflightStoreCopy(candidateDir, dataFile, payload, { serviceUser: "dinodia", previousReleasePath: context.previousReleasePath }),

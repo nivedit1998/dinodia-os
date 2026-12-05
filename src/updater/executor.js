@@ -1,6 +1,7 @@
 "use strict";
 
 const crypto = require("node:crypto");
+const { planRetention, applyRetention, installerRollbackTarget } = require("./retention");
 const fs = require("node:fs");
 const path = require("node:path");
 const zlib = require("node:zlib");
@@ -22,9 +23,10 @@ const DEFAULT_LIMITS = Object.freeze({
   clockSkewMs: 5 * 60_000,
   guardedBackups: 2,
   burnedReleases: 32,
-  // Disk is bounded: besides the active release, its predecessor and anything staged, keep this
-  // many of the most recent other releases as extra known-good recovery points.
-  extraRetainedReleases: 1,
+  // Staging needs room for the archive, its extraction and the store snapshot. Releases expand
+  // roughly 14x; the estimate is bounded by expandedBytes and never below this floor.
+  expansionFactor: 16,
+  minimumExpandedEstimateBytes: 128 * 1024 * 1024,
 });
 
 // Internal phases are richer than the contract the Hub/Platform validate. The
@@ -335,6 +337,8 @@ class NativeReleaseExecutor {
     requireManifestVersion = 2,
     authorizeOffline = false,
     onPersist = null,
+    updaterReleaseRoot = null,
+    updaterCurrentLink = null,
   } = {}) {
     if (!policy || !releaseRoot || !currentLink || !statePath || !envPath || !dataFile
       || typeof fetchImpl !== "function" || typeof preflight !== "function"
@@ -367,6 +371,9 @@ class NativeReleaseExecutor {
     this.requireManifestVersion = requireManifestVersion;
     this.authorizeOffline = authorizeOffline === true; // test-only: skip the live-authorization requirement
     this.onPersist = typeof onPersist === "function" ? onPersist : null; // test-only: simulate power loss after a durable write
+    // Root-owned updater copies (installed only by the manual installer). Retention keeps the one in use.
+    this.updaterReleaseRoot = updaterReleaseRoot ? path.resolve(updaterReleaseRoot) : null;
+    this.updaterCurrentLink = updaterCurrentLink ? path.resolve(updaterCurrentLink) : null;
     this.busy = false;
     this.state = this.#readState();
     this.#seedActiveReleaseFromCurrentBuild();
@@ -672,24 +679,61 @@ class NativeReleaseExecutor {
     return { ok: true, blocked: false };
   }
 
-  /** Remove old immutable releases. Never touches the active, previous, staged, candidate or legacy trees. */
-  #pruneReleases() {
+  /** The release a failed update would return to: the updater's recorded predecessor, else the installer's newest one. */
+  #rollbackTargetId(activeId) {
+    const recorded = this.state.previousBuildId;
+    if (recorded && recorded !== activeId && fs.existsSync(path.join(this.releaseRoot, recorded))) return recorded;
+    return installerRollbackTarget(this.releaseRoot, activeId);
+  }
+
+  /**
+   * Retention (owner decision 4 Dec 2026): keep the running release and ONE previous release, plus a
+   * staged candidate while it is pending. Removes only updater-managed software (see retention.js);
+   * never the Store, identity, configuration or store backups. Best effort: it never affects an install.
+   */
+  #pruneReleases({ extraKeep = [], keepDownloadDigest = null } = {}) {
     try {
-      const protectedIds = new Set([this.state.activeRelease?.releaseId, this.state.previousBuildId, this.state.candidateBuildId, this.state.staged?.releaseId].filter(Boolean));
       const active = this.#activeTarget();
-      if (active) protectedIds.add(path.basename(active.resolved));
-      const candidates = fs.readdirSync(this.releaseRoot).filter((name) => /^native-v2-[a-f0-9]{24}$/.test(name) && !protectedIds.has(name))
-        .map((name) => ({ name, at: fs.lstatSync(path.join(this.releaseRoot, name)).mtimeMs }))
-        .sort((a, b) => b.at - a.at);
-      for (const stale of candidates.slice(this.limits.extraRetainedReleases)) {
-        const target = path.join(this.releaseRoot, stale.name);
-        const info = fs.lstatSync(target);
-        if (!info.isDirectory() || info.isSymbolicLink() || fs.realpathSync(target) !== target) continue;
-        this.#unseal(target);
-        fs.rmSync(target, { recursive: true, force: true });
+      if (!active || active.kind !== "symlink") return []; // legacy/unknown layout: never prune
+      const activeId = path.basename(active.resolved);
+      const keep = [activeId, this.#rollbackTargetId(activeId), this.state.staged?.releaseId, ...extraKeep].filter(Boolean);
+      let updaterKeep = [];
+      if (this.updaterReleaseRoot && this.updaterCurrentLink) {
+        try { updaterKeep = [path.basename(fs.realpathSync(this.updaterCurrentLink))]; } catch { updaterKeep = []; }
       }
-      for (const name of fs.readdirSync(this.releaseRoot)) if (name.startsWith(".stage-")) fs.rmSync(path.join(this.releaseRoot, name), { recursive: true, force: true });
-    } catch { /* pruning is best-effort housekeeping and must never affect an install */ }
+      const plan = planRetention({ releaseRoot: this.releaseRoot, keep,
+        updaterReleaseRoot: updaterKeep.length ? this.updaterReleaseRoot : null, updaterKeep: [...updaterKeep, ...keep] });
+      const removed = applyRetention(plan);
+      this.#pruneDownloads(keepDownloadDigest);
+      return removed;
+    } catch { return []; }
+  }
+
+  /** Temporary packages: remove cached downloads other than the one for `keepDigest`. */
+  #pruneDownloads(keepDigest) {
+    try {
+      const dir = this.#downloadDir();
+      for (const name of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+        if (keepDigest && name.startsWith(`${keepDigest}.`)) continue;
+        const target = path.join(dir, name);
+        const info = fs.lstatSync(target);
+        if (info.isFile() && !info.isSymbolicLink()) fs.rmSync(target, { force: true });
+      }
+    } catch {}
+  }
+
+  #freeBytes() {
+    const disk = fs.statfsSync(this.releaseRoot);
+    return Number(disk.bavail) * Number(disk.bsize);
+  }
+
+  /** Bytes needed to download, extract and snapshot a release safely before anything is written. */
+  #stagingBytesNeeded(payload) {
+    const archive = Number.isSafeInteger(payload.artifactSize) ? payload.artifactSize : this.limits.archiveBytes;
+    const expanded = Math.min(this.limits.expandedBytes, Math.max(archive * this.limits.expansionFactor, this.limits.minimumExpandedEstimateBytes));
+    let store = 0;
+    try { store = fs.lstatSync(this.dataFile).size; } catch {}
+    return archive * 2 + expanded + store + Number(this.policy.minimumFreeBytes || 64 * 1024 * 1024);
   }
 
   #burnRelease(releaseId) {
@@ -758,6 +802,15 @@ class NativeReleaseExecutor {
         if (staged) this.#discardStaged();
         if (fs.existsSync(releasePath)) throw Object.assign(new Error("Release directories are immutable and cannot be replaced"), { code: "RELEASE_ALREADY_EXISTS" });
         fs.mkdirSync(this.releaseRoot, { recursive: true, mode: 0o755 });
+        // Check free space BEFORE staging. Retention first frees old managed software (never the
+        // running release or its rollback target); if there is still not enough room, defer without
+        // consuming the signed attempt so the next poll can try again.
+        const needed = this.#stagingBytesNeeded(payload);
+        if (this.#freeBytes() < needed) this.#pruneReleases({ keepDownloadDigest: payload.artifactSha256 });
+        if (this.#freeBytes() < needed) {
+          this.#saveState({ lastAttempt: this.#attempt(attempt, "downloading", { result: "deferred_insufficient_space" }) });
+          return { ok: true, idempotent: false, deferred: true, reason: "insufficient_space", status: this.status() };
+        }
         this.#saveState({ phase: "downloading", lastAttempt: attempt, legacyPath: null, staged: null });
         const archive = await this.#download(payload);
         this.#saveState({ phase: "verifying", lastAttempt: this.#attempt(attempt, "verifying") });
@@ -810,6 +863,16 @@ class NativeReleaseExecutor {
       if (releaseLock) releaseLock();
       this.busy = false;
     }
+  }
+
+  #removeFailedCandidate(releaseId) {
+    try {
+      if (!safeComponent(releaseId)) return;
+      const active = this.#activeTarget();
+      if (!active || path.basename(active.resolved) === releaseId) return;
+      const plan = planRetention({ releaseRoot: this.releaseRoot, keep: [] });
+      applyRetention({ remove: plan.remove.filter((entry) => (entry.kind === "release" && entry.name === releaseId) || entry.kind === "stage") });
+    } catch {}
   }
 
   #discardStaged() {
@@ -928,6 +991,9 @@ class NativeReleaseExecutor {
       const phase = recoveryError ? "failed" : blocked ? "manual_recovery" : switched ? "rolled_back" : "failed";
       this.#saveState({ phase, usedAttemptIds: used, staged: null,
         lastAttempt: { attemptId: attempt.attemptId, baseAttemptId: attemptId, retries: attempt.retries || 0, releaseId: payload.releaseId, phase: EXTERNAL_PHASE[phase], detail: phase, result, updatedAt: new Date(this.now()).toISOString() } });
+      // Reconcile before cleaning: only after a confirmed return to the predecessor is the failed,
+      // burned candidate (never reusable) removed. Nothing else is pruned after a failure.
+      if (phase === "rolled_back") this.#removeFailedCandidate(payload.releaseId);
       return { ok: false, code: recoveryError ? "ROLLBACK_FAILED" : blocked ? "ROLLBACK_BLOCKED" : error.code || "UPDATE_FAILED", status: this.status() };
     }
   }

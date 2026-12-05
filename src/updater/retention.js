@@ -1,0 +1,124 @@
+"use strict";
+
+// Hub software retention (owner decision, 4 December 2026): a Hub keeps its running release and
+// at most ONE previous installed release for local rollback, plus one temporary candidate while an
+// update is in progress. The Mac keeps the master release archive.
+//
+// This module only ever removes updater-managed SOFTWARE:
+//   * immutable release directories named native-v2-<24 hex> directly under the release root,
+//   * installer `previous-*` SYMLINKS that point at a release being removed (never a previous-*
+//     directory, which may be a preserved legacy tree),
+//   * abandoned `.stage-*` directories (callers hold the install lock),
+//   * root-owned updater copies named native-v2-<24 hex> under the updater release root.
+// It never touches the live household Store, identity, configuration, environment files, store
+// backups, the download cache, or anything it cannot positively identify. Symlinks are never
+// followed for removal and every removal is a real directory directly under its root.
+
+const fs = require("node:fs");
+const path = require("node:path");
+
+const RELEASE_NAME = /^native-v2-[a-f0-9]{24}$/;
+const PREVIOUS_LINK = /^previous-\d{8}T\d{6}Z-\d+$/;
+
+function realDirectoryUnder(root, name) {
+  const target = path.join(root, name);
+  try {
+    const info = fs.lstatSync(target);
+    if (!info.isDirectory() || info.isSymbolicLink()) return null;
+    return fs.realpathSync(target) === target ? target : null;
+  } catch { return null; }
+}
+
+function linkTargetName(root, name) {
+  const link = path.join(root, name);
+  try {
+    if (!fs.lstatSync(link).isSymbolicLink()) return null;
+    const raw = fs.readlinkSync(link);
+    const resolved = path.resolve(root, raw);
+    const real = (dir) => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };
+    if (real(path.dirname(resolved)) !== real(root)) return { outside: true, name: null };
+    return { outside: false, name: path.basename(resolved) };
+  } catch { return null; }
+}
+
+/**
+ * The installer's rollback target for a manually installed Hub: the newest `previous-*` symlink that
+ * points at an existing release other than the running one. Used only when the updater has not
+ * itself recorded a predecessor.
+ */
+function installerRollbackTarget(releaseRoot, activeId) {
+  const root = path.resolve(releaseRoot);
+  let names = [];
+  try { names = fs.readdirSync(root); } catch { return null; }
+  for (const name of names.filter((entry) => PREVIOUS_LINK.test(entry)).sort().reverse()) {
+    const target = linkTargetName(root, name);
+    if (target && !target.outside && RELEASE_NAME.test(target.name) && target.name !== activeId && realDirectoryUnder(root, target.name)) return target.name;
+  }
+  return null;
+}
+
+/**
+ * Pure plan. `keep` are release ids that must survive (running, rollback target, staged candidate).
+ * Returns the exact entries that would be removed; nothing is changed.
+ */
+function planRetention({ releaseRoot, keep = [], updaterReleaseRoot = null, updaterKeep = [] }) {
+  const root = path.resolve(releaseRoot);
+  const protect = new Set(keep.filter((id) => RELEASE_NAME.test(String(id || ""))));
+  const remove = [];
+  let names = [];
+  try { names = fs.readdirSync(root); } catch { names = []; }
+  for (const name of names) {
+    if (RELEASE_NAME.test(name)) {
+      if (!protect.has(name) && realDirectoryUnder(root, name)) remove.push({ kind: "release", path: path.join(root, name), name });
+    } else if (PREVIOUS_LINK.test(name)) {
+      const target = linkTargetName(root, name);
+      // Only a symlink that points at a release we remove, or at nothing at all, is installer bookkeeping we may clear.
+      if (target && !target.outside && (!protect.has(target.name) || !realDirectoryUnder(root, target.name))) remove.push({ kind: "previous-link", path: path.join(root, name), name });
+    } else if (name.startsWith(".stage-") && realDirectoryUnder(root, name)) {
+      remove.push({ kind: "stage", path: path.join(root, name), name });
+    }
+  }
+  if (updaterReleaseRoot) {
+    const uroot = path.resolve(updaterReleaseRoot);
+    const ukeep = new Set(updaterKeep.filter((id) => RELEASE_NAME.test(String(id || ""))));
+    let unames = [];
+    try { unames = fs.readdirSync(uroot); } catch { unames = []; }
+    for (const name of unames) {
+      if (RELEASE_NAME.test(name) && !ukeep.has(name) && realDirectoryUnder(uroot, name)) remove.push({ kind: "updater-release", path: path.join(uroot, name), name });
+      else if (name.startsWith(".stage-") && realDirectoryUnder(uroot, name)) remove.push({ kind: "updater-stage", path: path.join(uroot, name), name });
+    }
+  }
+  return { keep: [...protect], updaterKeep: [...updaterKeep], remove };
+}
+
+function makeRemovable(directory) {
+  const visit = (current) => {
+    try { fs.chmodSync(current, 0o700); } catch {}
+    let entries = [];
+    try { entries = fs.readdirSync(current, { withFileTypes: true }); } catch { return; }
+    for (const entry of entries) if (entry.isDirectory()) visit(path.join(current, entry.name));
+  };
+  visit(directory);
+}
+
+/** Apply a plan made by planRetention. Re-checks every entry immediately before removal. */
+function applyRetention(plan) {
+  const removed = [];
+  for (const entry of plan.remove) {
+    const root = path.dirname(entry.path);
+    try {
+      if (entry.kind === "previous-link") {
+        if (!fs.lstatSync(entry.path).isSymbolicLink()) continue;
+        fs.unlinkSync(entry.path);
+      } else {
+        if (!realDirectoryUnder(root, entry.name)) continue;
+        makeRemovable(entry.path);
+        fs.rmSync(entry.path, { recursive: true, force: true });
+      }
+      removed.push(entry.name);
+    } catch { /* best effort: a failed removal never affects the running release */ }
+  }
+  return removed;
+}
+
+module.exports = { planRetention, applyRetention, installerRollbackTarget, RELEASE_NAME };

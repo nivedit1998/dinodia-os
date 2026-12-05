@@ -6,7 +6,7 @@ source_dir="$(realpath -e "${1:?reviewed release directory required}")"
 build_id="${2:?reviewed build identity required}"
 [[ "$build_id" =~ ^native-v2-[a-f0-9]{24}$ ]] || { echo "Invalid Native V2 updater release identity." >&2; exit 1; }
 [[ "$source_dir" == "/opt/dinodia-os-releases/$build_id" ]] || { echo "Updater source is outside the immutable reviewed release." >&2; exit 1; }
-[[ -f "$source_dir/src/updater/service.js" && -f "$source_dir/src/updater/executor.js" && -f "$source_dir/src/updater/releaseManifest.js" && -f "$source_dir/src/updater/rolloutPolicy.js" && -f "$source_dir/src/automations/constants.js" && -f "$source_dir/systemd/dinodia-os-updater.service" ]] || { echo "The reviewed updater package is incomplete." >&2; exit 1; }
+[[ -f "$source_dir/src/updater/service.js" && -f "$source_dir/src/updater/executor.js" && -f "$source_dir/src/updater/releaseManifest.js" && -f "$source_dir/src/updater/rolloutPolicy.js" && -f "$source_dir/src/updater/retention.js" && -f "$source_dir/src/automations/constants.js" && -f "$source_dir/systemd/dinodia-os-updater.service" ]] || { echo "The reviewed updater package is incomplete." >&2; exit 1; }
 id dinodia >/dev/null 2>&1 || { echo "The existing Dinodia service account is unavailable." >&2; exit 1; }
 
 root=/usr/lib/dinodia-os-updater
@@ -66,7 +66,7 @@ restore() {
 trap restore EXIT
 
 install -d -o root -g root -m 0755 "$stage/src/updater" "$stage/src/automations"
-for name in service.js executor.js releaseManifest.js rolloutPolicy.js; do install -o root -g root -m 0444 "$source_dir/src/updater/$name" "$stage/src/updater/$name"; done
+for name in service.js executor.js releaseManifest.js rolloutPolicy.js retention.js; do install -o root -g root -m 0444 "$source_dir/src/updater/$name" "$stage/src/updater/$name"; done
 install -o root -g root -m 0444 "$source_dir/src/automations/constants.js" "$stage/src/automations/constants.js"
 install -o root -g root -m 0444 "$source_dir/systemd/dinodia-os-updater.service" "$stage/dinodia-os-updater.service"
 chown -R root:root "$stage"

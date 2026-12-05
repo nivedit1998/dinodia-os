@@ -96,13 +96,19 @@ test("sign verifies its own signature; verify independently catches tampering, w
   const c = await toolchain(t);
   const dry = await run(signArgs(c));
   assert.equal(dry.dryRun, true);
-  assert.equal(dry.approvalSummary.targetHub, "PI-TEST-1");
-  assert.equal(dry.approvalSummary.installWindow, "Europe/London@01:00-04:00", "default window");
-  assert.equal(dry.payload.activation.window.timeZone, "Europe/London");
-  assert.equal(dry.approvalSummary.validityHours, 24, "default validity");
+  assert.deepEqual(dry.approvalSummary.targetHubs, ["PI-TEST-1"]);
+  assert.equal(dry.approvalSummary.installWindow, "Europe/London 01:00-04:00", "default window");
+  const draft = JSON.parse(fs.readFileSync(dry.draft, "utf8"));
+  assert.equal(draft.activation.window.timeZone, "Europe/London");
+  assert.equal(Date.parse(draft.expiresAt) - Date.parse(draft.releasedAt), 24 * 3600_000 + 60_000, "default validity 24 h");
+  assert.equal(fs.existsSync(path.join(c.out, "manifest.attempt-0001.json")), false, "a dry run signs nothing");
+  // Re-running the dry run later shows the SAME frozen draft and digest (the token signs what was reviewed).
+  const again = await run(signArgs(c));
+  assert.equal(again.approvalSummary.manifestDigest, dry.approvalSummary.manifestDigest);
   await assert.rejects(() => run(signArgs(c, ["--execute"])), /confirm-manifest-digest/);
   await assert.rejects(() => run(signArgs(c, ["--execute", "--confirm-manifest-digest", "0".repeat(64)])), /must equal the manifestDigest/);
-  await assert.rejects(() => run(signArgs(c, ["--hub", "PI-TEST-2"])), /exactly one Hub/);
+  await assert.rejects(() => run(signArgs(c, ["--hub", "PI-TEST-2"])), /approve-wave-size 2/);
+  await assert.rejects(() => run(signArgs(c, ["--hub", "PI-TEST-1"])), /each --hub may appear once/);
   await assert.rejects(() => run(signArgs(c, ["--expires-in-hours", "73"])), /between 0 and 72/);
   const signed = await signNow(c);
   const base = ["verify", "--manifest", signed.manifestPath, "--artifact", path.join(c.out, "artifact.tar.gz"), "--public-key", c.keys.publicKey, "--hub-serial", "PI-TEST-1", "--allowed-host", "releases.example.invalid"];
@@ -132,12 +138,20 @@ test("an external signer (hardware/off-device) signs canonical bytes and its ans
   const c = await toolchain(t);
   const helper = path.join(c.dir, "signer.js");
   fs.writeFileSync(helper, `const crypto=require("crypto"),fs=require("fs");const key=crypto.createPrivateKey(fs.readFileSync(${JSON.stringify(c.privateKey)},"utf8"));let b=[];process.stdin.on("data",d=>b.push(d)).on("end",()=>process.stdout.write(crypto.sign(null,Buffer.concat(b),key).toString("base64url")));`);
-  const args = signArgs(c).map((x) => (x === `file:${c.privateKey}` ? `external:${process.execPath} ${helper}` : x)).concat(["--external-approved", "yes"]);
-  assert.equal((await run(args)).dryRun, true);
+  const args = signArgs(c).map((x) => (x === `file:${c.privateKey}` ? `external:${JSON.stringify([process.execPath, helper])}` : x));
+  const dry = await run(args);
+  assert.equal(dry.dryRun, true);
+  const confirm = ["--execute", "--confirm-manifest-digest", dry.approvalSummary.manifestDigest];
   const liar = path.join(c.dir, "liar.js");
   fs.writeFileSync(liar, `process.stdin.resume();process.stdin.on("end",()=>process.stdout.write("A".repeat(86)));`);
-  await assert.rejects(() => run(args.map((x) => (x.startsWith("external:") ? `external:${process.execPath} ${liar}` : x))), /does not verify/);
-  await assert.rejects(() => run(args.map((x) => (x.startsWith("external:") ? "external:/nonexistent-signer" : x))), /external signer failed/);
+  await assert.rejects(() => run(args.map((x) => (x.startsWith("external:") ? `external:${process.execPath} ${liar}` : x)).concat(confirm)), /does not verify/);
+  await assert.rejects(() => run(args.map((x) => (x.startsWith("external:") ? "external:/nonexistent-signer" : x)).concat(confirm)), /external signer failed/);
+  const short = path.join(c.dir, "short.js");
+  fs.writeFileSync(short, `process.stdin.resume();process.stdin.on("end",()=>process.stdout.write("AAAA"));`);
+  await assert.rejects(() => run(args.map((x) => (x.startsWith("external:") ? `external:${process.execPath} ${short}` : x)).concat(confirm)), /raw 64-byte Ed25519/);
+  // A path with spaces works through the JSON form, and the signature covers exactly the reviewed draft.
+  const signed = await run(args.concat(confirm));
+  assert.equal(signed.manifestDigest, dry.approvalSummary.manifestDigest);
 });
 
 test("publish uploads first, verifies read-back, is idempotent, never replaces bytes, and refuses production", async (t) => {
