@@ -213,6 +213,8 @@ async function waitHealthy(timeoutMs = 60_000) {
     assert.equal(readState().highWatermarkSequence, 2, "anti-downgrade floor persisted across the rollback");
     assert.ok(["MANIFEST_REPLAYED", "SEQUENCE_NOT_NEWER", "RELEASE_PREVIOUSLY_ATTEMPTED"].includes((await apply(readEnvelope("C"))).code), "the rolled-back release cannot be re-applied");
     assert.equal(store.identity.serial, before.store.identity.serial, "identity preserved");
+    assert.equal(fs.existsSync(`/opt/dinodia-os-releases/${index.releases.C.releaseId}`), false, "RETENTION: the failed candidate C was removed after the confirmed rollback");
+    assert.ok(fs.existsSync(`/opt/dinodia-os-releases/${index.releases.A.releaseId}`), "RETENTION: the rollback predecessor A of the running release B is kept");
     return { measured, lastAttempt: s.lastAttempt, storeVersion: store.version };
   });
 
@@ -268,6 +270,15 @@ async function waitHealthy(timeoutMs = 60_000) {
     assert.equal(s.trustState, "ready");
     const downloads = fs.existsSync("/opt/dinodia-os-releases/.downloads") ? fs.readdirSync("/opt/dinodia-os-releases/.downloads") : [];
     assert.equal(downloads.filter((n) => n.endsWith(".tar.gz")).length, 0, "no verified archives left on disk");
+    const releaseDirs = fs.readdirSync("/opt/dinodia-os-releases").filter((n) => /^native-v2-[a-f0-9]{24}$/.test(n)).sort();
+    const running = activeBuild();
+    const named = Object.fromEntries(Object.entries(index.releases).map(([k, v]) => [v.releaseId, k]));
+    evidence.retention = { running: named[running], kept: releaseDirs.map((id) => named[id] || id), stages: fs.readdirSync("/opt/dinodia-os-releases").filter((n) => n.startsWith(".stage-")), updaterCopies: fs.existsSync("/usr/lib/dinodia-os-updater/releases") ? fs.readdirSync("/usr/lib/dinodia-os-updater/releases") : [] };
+    assert.ok(releaseDirs.includes(running), "RETENTION: the running release is kept");
+    assert.ok(releaseDirs.length <= 2, `RETENTION: only the running release and one previous remain (${evidence.retention.kept.join(", ")})`);
+    assert.equal(evidence.retention.stages.length, 0, "RETENTION: no abandoned staging directories");
+    assert.ok(!releaseDirs.includes(index.releases.C.releaseId), "RETENTION: the failed candidate never comes back");
+    assert.ok("e2e-revoked-by-candidate" in readStore().security.revokedOperatorJtis, "RETENTION: the live household Store was preserved through every cleanup");
     evidence.disk = { releaseDirs: fs.readdirSync("/opt/dinodia-os-releases").filter((n) => n.startsWith("native-v2-")).length, du: sh("du", ["-sm", "/opt/dinodia-os-releases"]).split("\t")[0] + " MB" };
   });
 
