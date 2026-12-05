@@ -135,6 +135,25 @@ async function waitHealthy(timeoutMs = 60_000) {
     sh("bash", [path.join(dir, "scripts/install-updater-service.sh"), dir, A.releaseId], { stdio: "pipe" });
     sh("systemctl", ["start", "dinodia-os.service"]);
     await waitHealthy();
+    // Like Din Home 1 (5 Dec 2026): the household has recorded and settled a room deletion, so the
+    // Store keeps its deletion security ledger beside dinodia.json. Every Store preflight below must
+    // carry that companion file, or the Store refuses to load (area_delete_ledger_missing).
+    sh("systemctl", ["stop", "dinodia-os.service"]);
+    sh("runuser", ["-u", "dinodia", "--", "/usr/bin/node", "-e", `
+      const crypto = require("node:crypto"); const { Store } = require("/opt/dinodia-os/src/store");
+      (async () => {
+        const file = "${dataFile}";
+        const store = new Store(file);
+        await store.saveArea({ name: "E2E Room 1" }, "e2e-r1"); await store.saveArea({ name: "E2E Room 2" }, "e2e-r2");
+        const plan = store.areaDeletionPlan("e2e-r1");
+        await store.fenceAreaDeletion(crypto.randomUUID(), { areaId: "e2e-r1", digest: plan.digest, cloudDigest: "d".repeat(64), confirmationName: "E2E Room 1" });
+        await store.flushPersist();
+        const settled = new Store(file); await settled.persist(); await settled.flushPersist();
+      })().catch((e) => { console.error(e); process.exit(1); });`], { stdio: "pipe" });
+    assert.ok(fs.existsSync(`${dataFile}.deletion-ledger.json`), "the household Store has a deletion ledger");
+    assert.ok(readStore().deletionLedger.revision > 0, "the deletion has settled into dinodia.json");
+    sh("systemctl", ["start", "dinodia-os.service"]);
+    await waitHealthy();
     const s = await status();
     assert.equal(s.trustState, "unprovisioned");
     return { releaseId: A.releaseId, installerSocket: sh("stat", ["-c", "%U:%G:%a", "/run/dinodia-os-updater/control.sock"]).trim() };
