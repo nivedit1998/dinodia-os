@@ -371,6 +371,19 @@ test("installed updater package layout matches systemd and loads all modules fro
   assert.equal(fs.existsSync(path.join(updaterDir, "releaseManifest.js")), true);
 });
 
+test("UPDATER UNIT keeps CAP_SETUID: no explicit User= (systemd 257 drops CAP_SETUID for User=root) and the installer proves the running process holds it", () => {
+  const unit = fs.readFileSync(path.join(__dirname, "..", "systemd", "dinodia-os-updater.service"), "utf8");
+  const service = unit.split(/^\[Service\]$/m)[1].split(/^\[/m)[0];
+  assert.doesNotMatch(service, /^User=/m, "an explicit User= line removes CAP_SETUID on systemd 257; the Store preflight's runuser then fails");
+  assert.match(service, /^Group=dinodia$/m);
+  assert.match(service, /^NoNewPrivileges=true$/m);
+  const bounding = service.match(/^CapabilityBoundingSet=(.*)$/m)?.[1].split(/\s+/) || [];
+  for (const cap of ["CAP_SETUID", "CAP_SETGID"]) assert.ok(bounding.includes(cap), cap);
+  const installer = fs.readFileSync(path.join(__dirname, "..", "scripts", "install-updater-service.sh"), "utf8");
+  assert.match(installer, /\/proc\/"\$new_pid"\/status/);
+  assert.match(installer, /16#\$cap_eff & 0xc0\) == 0xc0/);
+});
+
 test("local updater IPC exposes only status and signed-envelope apply, never arbitrary privileged commands", async (t) => {
   const root = tempRoot(t);
   const socketPath = path.join(root, "control.sock");

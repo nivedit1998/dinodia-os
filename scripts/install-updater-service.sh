@@ -209,6 +209,10 @@ new_pid="${verified%% *}"
 trust_state="${verified#* }"
 [[ "$(realpath -e /proc/"$new_pid"/root 2>/dev/null || echo /)" == / ]] || { echo "The updater process is not in the host root." >&2; exit 1; }
 tr '\0' ' ' </proc/"$new_pid"/cmdline | grep -Fq "/usr/lib/dinodia-os-updater/current/src/updater/service.js" || { echo "The running updater process is not the installed updater service." >&2; exit 1; }
+# The updater must really hold CAP_SETUID and CAP_SETGID: its Store preflight runs `runuser -u dinodia`.
+# (An explicit User=root in the unit silently removes CAP_SETUID on systemd 257.)
+cap_eff="$(awk '/^CapEff:/ {print $2}' /proc/"$new_pid"/status 2>/dev/null || true)"
+[[ "$cap_eff" =~ ^[0-9a-fA-F]+$ ]] && (( (16#$cap_eff & 0xc0) == 0xc0 )) || { echo "The running updater lacks CAP_SETUID/CAP_SETGID (CapEff=${cap_eff:-unknown}); it could not run the Store preflight as dinodia." >&2; exit 1; }
 [[ "$(realpath -e "$current")" == "$release" ]] || { echo "The updater pointer moved during installation." >&2; exit 1; }
 [[ "$(stat -c '%U' /usr/lib/dinodia-os-updater/current/src/updater/service.js)" == root ]] || { echo "Updater executable is not root-owned." >&2; exit 1; }
 complete=1

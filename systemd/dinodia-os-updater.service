@@ -7,7 +7,9 @@ RequiresMountsFor=/opt/dinodia-os-releases /var/lib/dinodia-os-updater
 
 [Service]
 Type=simple
-User=root
+# No User= line on purpose: the service runs as root by default. On systemd 257 (Debian 13, the Pi)
+# an EXPLICIT User=root removes CAP_SETUID from the process, so the Store preflight's
+# `runuser -u dinodia` fails with "cannot set user id" and every OTA fails at staging.
 Group=dinodia
 ExecStart=/usr/bin/node /usr/lib/dinodia-os-updater/current/src/updater/service.js
 Restart=on-failure
