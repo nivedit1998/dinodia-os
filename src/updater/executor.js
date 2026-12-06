@@ -957,8 +957,13 @@ class NativeReleaseExecutor {
       }
       this.#saveState({ phase: "maintenance", previousTarget: previous, previousBuildId, candidateBuildId: payload.releaseId, legacyPath: null, storeBackup: null,
         lastAttempt: this.#attempt(attempt, "maintenance") });
-      await this.stopService();
+      // Mark the stop as begun BEFORE awaiting it: a stop that times out or errors may still complete
+      // (systemd keeps stopping the unit), and every failure after this point must restart the app.
       serviceStopped = true;
+      try { await this.stopService(); } catch (stopError) {
+        if (stopError?.simulatedPowerLoss === true) throw stopError;
+        throw Object.assign(new Error("The Hub service did not stop cleanly"), { code: "SERVICE_STOP_FAILED" });
+      }
       const storeBackup = this.#backupStore(`${attemptId}-${crypto.randomUUID()}`);
       this.#saveState({ storeBackup, lastAttempt: this.#attempt(attempt, "maintenance") });
       checkDeadline();

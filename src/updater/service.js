@@ -437,8 +437,9 @@ async function main() {
       const values = Object.fromEntries(out.split("\n").filter(Boolean).map((line) => line.split(/=(.*)/s).slice(0, 2)));
       return { ok: values.ActiveState === "active" && values.SubState === "running", restarts: Number(values.NRestarts || 0) };
     },
-    stopService: async () => fixedCommand("/bin/systemctl", ["stop", "dinodia-os.service"]),
-    startService: async () => fixedCommand("/bin/systemctl", ["start", "dinodia-os.service"]),
+    // systemd allows the Hub up to TimeoutStopSec (90 s default) to exit; the Hub needs ~20 s. Wait longer than that.
+    stopService: async () => fixedCommand("/bin/systemctl", ["stop", "dinodia-os.service"], { timeout: 120_000 }),
+    startService: async () => fixedCommand("/bin/systemctl", ["start", "dinodia-os.service"], { timeout: 60_000 }),
     healthCheck: async (expectedBuildId) => {
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 2_000);

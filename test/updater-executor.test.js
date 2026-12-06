@@ -686,6 +686,21 @@ test("power loss between service operations (stop/start/switch) never loses data
   }
 });
 
+test("a stop that fails or times out restarts the unchanged app and reports SERVICE_STOP_FAILED", async (t) => {
+  const f = fixture(t);
+  let stops = 0;
+  f.executor.stopService = async () => { stops += 1; throw new Error("fixed updater service operation failed"); };
+  const startsBefore = f.calls.start;
+  const id = releaseId(2);
+  const result = await f.executor.execute(f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 }));
+  assert.equal(result.ok, false);
+  assert.equal(result.code, "SERVICE_STOP_FAILED");
+  assert.equal(stops, 1);
+  assert.equal(f.calls.start, startsBefore + 1, "the app is started again after the failed stop");
+  assert.equal(result.status.lastAttempt.result, "SERVICE_STOP_FAILED");
+  assert.equal(fs.realpathSync(f.currentLink), fs.realpathSync(f.oldRelease), "the link still points at the previous release");
+});
+
 test("status always reports a phase from the existing Hub/Platform contract", async (t) => {
   const f = fixture(t, { unhealthy: [releaseId(2)], rollbackCompatible: false });
   const id = releaseId(2);
