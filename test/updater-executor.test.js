@@ -185,6 +185,7 @@ test("a signed v2 release is staged, probation-checked and activated; exact retr
   assert.equal(activated.ok, true, JSON.stringify(activated));
   assert.equal(activated.status.phase, "active");
   assert.equal(f.activeBuild(), id);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.currentLink, "BUILD.json"), "utf8")).nativeOnly, true, "an OTA release is a certified native-only rollback target for the manual installer");
   assert.equal(fs.readFileSync(path.join(f.currentLink, ".env"), "utf8"), `DISPOSABLE_TEST_ONLY=value\nDINODIA_BUILD_ID=${id}\n`);
   assert.equal(f.state().highWatermarkSequence, 1);
   assert.equal(fs.statSync(fs.realpathSync(f.currentLink)).mode & 0o777, 0o555);

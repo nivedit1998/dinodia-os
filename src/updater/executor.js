@@ -849,7 +849,9 @@ class NativeReleaseExecutor {
         this.#copyEnvironment(stagePath, payload.releaseId);
         const candidateBuildId = await this.preflight(stagePath, payload, { previousReleasePath: previous.resolved });
         if (candidateBuildId !== payload.releaseId) throw Object.assign(new Error("The staged source fingerprint does not match its signed release identity"), { code: "BUILD_ID_MISMATCH" });
-        const buildRecord = { buildId: candidateBuildId, packageVersion: payload.releaseVersion, mode: "native-v2", storeSchemaVersion: payload.storeSchemaVersion, sequence: payload.sequence ?? null };
+        // nativeOnly: the candidate just passed the native-only install preflight. Without this marker the manual installer
+        // classifies an OTA-installed release as an unsafe rollback target and would leave the app stopped if it failed.
+        const buildRecord = { buildId: candidateBuildId, packageVersion: payload.releaseVersion, mode: "native-v2", nativeOnly: true, storeSchemaVersion: payload.storeSchemaVersion, sequence: payload.sequence ?? null };
         fs.writeFileSync(path.join(stagePath, "BUILD.json"), `${JSON.stringify(buildRecord)}\n`, { mode: 0o644, flag: "wx" });
         sealReleaseForRuntime(stagePath);
         await this.storePreflight(stagePath, payload, { previousReleasePath: previous.resolved });
