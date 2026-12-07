@@ -471,11 +471,19 @@ class NativeReleaseExecutor {
     this.#atomicSymlink(releasePath, `candidate-${attemptId}`, beforeRename);
   }
 
-  #copyEnvironment(candidateDir) {
+  #copyEnvironment(candidateDir, buildId = null) {
     const stat = fs.statSync(this.envPath);
     if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error("The existing private OS environment file is unavailable or has unsafe permissions");
     const target = path.join(candidateDir, ".env");
-    fs.copyFileSync(this.envPath, target, fs.constants.COPYFILE_EXCL);
+    if (buildId && /^native-v2-[0-9a-f]{24}$/.test(buildId)) {
+      // The running app reports DINODIA_BUILD_ID; carry the environment over but stamp the candidate's own
+      // signed identity (the manual installer does the same), never the predecessor's.
+      const lines = fs.readFileSync(this.envPath, "utf8").split(/\r?\n/).filter((line) => line && !/^DINODIA_BUILD_ID=/.test(line));
+      lines.push(`DINODIA_BUILD_ID=${buildId}`);
+      fs.writeFileSync(target, `${lines.join("\n")}\n`, { mode: 0o600, flag: "wx" });
+    } else {
+      fs.copyFileSync(this.envPath, target, fs.constants.COPYFILE_EXCL);
+    }
     try { fs.chownSync(target, stat.uid, stat.gid); }
     catch {
       const copied = fs.statSync(target);
@@ -838,7 +846,7 @@ class NativeReleaseExecutor {
         stagePath = fs.mkdtempSync(path.join(this.releaseRoot, `.stage-${payload.releaseId}-`));
         await extractSafeUstarGzipFile(archive, stagePath, this.limits);
         fs.rmSync(archive, { force: true }); // verified bytes are now extracted; keep the disk bounded
-        this.#copyEnvironment(stagePath);
+        this.#copyEnvironment(stagePath, payload.releaseId);
         const candidateBuildId = await this.preflight(stagePath, payload, { previousReleasePath: previous.resolved });
         if (candidateBuildId !== payload.releaseId) throw Object.assign(new Error("The staged source fingerprint does not match its signed release identity"), { code: "BUILD_ID_MISMATCH" });
         const buildRecord = { buildId: candidateBuildId, packageVersion: payload.releaseVersion, mode: "native-v2", storeSchemaVersion: payload.storeSchemaVersion, sequence: payload.sequence ?? null };
@@ -928,13 +936,17 @@ class NativeReleaseExecutor {
     let switched = false;
     let serviceStopped = false;
     const { staged, highWatermarkSequence, burnedReleaseIds } = this.state;
-    const checkDeadline = () => {
+    // The Platform's activation lease (a short window from the poll that carried the approval) only guards the
+    // decision to START: once the app is stopped, aborting only costs another restart cycle, and a stop can take
+    // longer than the lease (it took 15-70 s on the Pi against a 20 s lease, causing 83 retries on 7 Dec 2026).
+    // After the stop only the signed expiry and the activation window still apply.
+    const checkDeadline = ({ lease = true } = {}) => {
       const now = this.now();
       const windowOpen = !payload.activation || activationDecision({
         now, activation: payload.activation, hubSerial: this.hubSerial(), attemptId,
         expiresAt: Date.parse(payload.expiresAt),
       }).allowed;
-      if ((!this.authorizeOffline && this.monotonicNow() >= authorization)
+      if ((lease && !this.authorizeOffline && this.monotonicNow() >= authorization)
         || now >= Date.parse(payload.expiresAt) || !windowOpen) {
         throw Object.assign(new Error("Activation approval expired before switching"), { code: "ACTIVATION_LEASE_EXPIRED" });
       }
@@ -955,6 +967,7 @@ class NativeReleaseExecutor {
       if (!Number.isSafeInteger(availableBytes) || !Number.isSafeInteger(requiredFreeBytes) || availableBytes < requiredFreeBytes) {
         throw Object.assign(new Error("Insufficient free space for a recoverable release activation"), { code: "INSUFFICIENT_UPDATE_SPACE" });
       }
+      checkDeadline(); // full check (including the lease) immediately before the app is stopped
       this.#saveState({ phase: "maintenance", previousTarget: previous, previousBuildId, candidateBuildId: payload.releaseId, legacyPath: null, storeBackup: null,
         lastAttempt: this.#attempt(attempt, "maintenance") });
       // Mark the stop as begun BEFORE awaiting it: a stop that times out or errors may still complete
@@ -966,14 +979,14 @@ class NativeReleaseExecutor {
       }
       const storeBackup = this.#backupStore(`${attemptId}-${crypto.randomUUID()}`);
       this.#saveState({ storeBackup, lastAttempt: this.#attempt(attempt, "maintenance") });
-      checkDeadline();
+      checkDeadline({ lease: false });
       // Crossing the irreversible boundary: record intent (and burn the sequence
       // number) durably BEFORE the link moves, so a crash anywhere afterwards is
       // recoverable and a replay of this or any older release is refused.
       this.#saveState({ phase: "activating", highWatermarkSequence: Math.max(Number(this.state.highWatermarkSequence || 0), Number(payload.sequence || 0)),
         burnedReleaseIds: this.#burnRelease(payload.releaseId), staged: null,
         lastAttempt: this.#attempt(attempt, "activating") });
-      this.#switchTo(releasePath, attemptId, checkDeadline);
+      this.#switchTo(releasePath, attemptId, () => checkDeadline({ lease: false }));
       switched = true;
       await this.startService();
       this.#saveState({ phase: "health_check", lastAttempt: this.#attempt(attempt, "health_check") });

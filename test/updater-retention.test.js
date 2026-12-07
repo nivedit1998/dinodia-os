@@ -78,3 +78,16 @@ test("keepAllReleases: when the rollback target is unknown no release directory 
     assert.ok(fs.existsSync(path.join(releases, "previous-20261201T000000Z-2")));
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test("abandoned installer staging folders (.staging-*) are removed, the running release is not", (t) => {
+  const { releases } = tree(t);
+  fs.mkdirSync(path.join(releases, id(1)));
+  fs.mkdirSync(path.join(releases, `.staging-${id(7)}-38119`));
+  fs.mkdirSync(path.join(releases, "unrelated"));
+  const plan = planRetention({ releaseRoot: releases, keep: [id(1)] });
+  assert.deepEqual(plan.remove.map((entry) => entry.name), [`.staging-${id(7)}-38119`]);
+  applyRetention(plan);
+  assert.equal(fs.existsSync(path.join(releases, id(1))), true);
+  assert.equal(fs.existsSync(path.join(releases, "unrelated")), true);
+  assert.equal(fs.existsSync(path.join(releases, `.staging-${id(7)}-38119`)), false);
+});

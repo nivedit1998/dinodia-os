@@ -119,7 +119,7 @@ function fixture(t, { unhealthy = [], rollbackCompatible = true, restartsDuringP
     authorizeOffline,
     preflight: async (candidateDir, payload) => {
       assert.equal(fs.readFileSync(path.join(candidateDir, "marker"), "utf8"), payload.releaseId);
-      assert.equal(fs.readFileSync(path.join(candidateDir, ".env"), "utf8"), "DISPOSABLE_TEST_ONLY=value\n");
+      assert.equal(fs.readFileSync(path.join(candidateDir, ".env"), "utf8"), `DISPOSABLE_TEST_ONLY=value\nDINODIA_BUILD_ID=${payload.releaseId}\n`);
       return payload.releaseId;
     },
     storePreflight: async (candidateDir, payload) => { assert.equal(payload.storeSchemaVersion, 3); return { ok: true }; },
@@ -185,7 +185,7 @@ test("a signed v2 release is staged, probation-checked and activated; exact retr
   assert.equal(activated.ok, true, JSON.stringify(activated));
   assert.equal(activated.status.phase, "active");
   assert.equal(f.activeBuild(), id);
-  assert.equal(fs.readFileSync(path.join(f.currentLink, ".env"), "utf8"), "DISPOSABLE_TEST_ONLY=value\n");
+  assert.equal(fs.readFileSync(path.join(f.currentLink, ".env"), "utf8"), `DISPOSABLE_TEST_ONLY=value\nDINODIA_BUILD_ID=${id}\n`);
   assert.equal(f.state().highWatermarkSequence, 1);
   assert.equal(fs.statSync(fs.realpathSync(f.currentLink)).mode & 0o777, 0o555);
   assert.equal(fs.existsSync(path.join(f.releaseRoot, ".downloads", `${first.payload.artifactSha256}.tar.gz`)), false, "verified archive removed once extracted");
@@ -450,7 +450,8 @@ test("fleet activation must be delivered again after staging", async (t) => {
   const clock = { now: fixedNow };
   let expireAtSwitch = true;
   const f = fixture(t, { clock, onPersist: (phase) => {
-    if (phase === "activating" && expireAtSwitch) { clock.monotonic = fixedNow + 20_000; clock.now -= 1_000; }
+    // The lease runs out while the release is being fetched and verified, i.e. BEFORE the app is stopped.
+    if (phase === "verifying" && expireAtSwitch) { clock.monotonic = fixedNow + 20_000; clock.now -= 1_000; }
   } });
   const strict = f.build({ authorizeOffline: false });
   const id = releaseId(2);
@@ -464,12 +465,30 @@ test("fleet activation must be delivered again after staging", async (t) => {
   const expired = await strict.execute(envelope, { authorization: fixedNow + 20_000 });
   assert.equal(expired.deferred, true);
   assert.equal(f.activeBuild(), f.oldId);
-  assert.equal(f.calls.start, 1, "the existing release is restarted");
+  assert.equal(f.calls.stop, 0, "an expired lease is caught BEFORE the app is stopped, so the household sees no restart");
   expireAtSwitch = false;
   const activated = await strict.execute(envelope, { authorization: f.clock.monotonic + 20_000 });
   assert.equal(activated.ok, true, JSON.stringify(activated));
   assert.equal(f.activeBuild(), id);
   assert.equal(f.origin.requests.length, 1);
+});
+
+test("a stop that outlives the 20 s activation lease still activates (7 Dec 2026: 83 pointless restarts)", async (t) => {
+  const clock = { now: fixedNow };
+  const f = fixture(t, { clock, onPersist: (phase) => {
+    // The app stops slowly: by the time it is down, the lease that authorised the start has run out.
+    if (phase === "maintenance") clock.monotonic = fixedNow + 60_000;
+  } });
+  const strict = f.build({ authorizeOffline: false });
+  const id = releaseId(2);
+  const envelope = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id), { sequence: 1 });
+  assert.equal((await strict.execute(envelope, { authorization: fixedNow + 20_000 })).deferred, true, "the first delivery only stages the release");
+  assert.equal(f.calls.stop, 0);
+  const result = await strict.execute(envelope, { authorization: fixedNow + 20_000 });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.notEqual(result.deferred, true, JSON.stringify(result));
+  assert.equal(f.activeBuild(), id, JSON.stringify(result));
+  assert.equal(f.calls.stop, 1, "stopped exactly once");
 });
 
 test("one installer at a time: concurrent offers and a live manual installer both lose to the first", async (t) => {
