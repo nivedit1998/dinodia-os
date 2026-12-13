@@ -139,6 +139,8 @@ elif [[ "$OLD_RELEASE_KNOWN_UNHEALTHY" -eq 1 ]]; then
 else
   echo "Previous release recovery classification: not certified as a healthy native-only recovery target; it will not be reactivated after a failed switch"
 fi
+mkdir "$STAGE_DIR"
+
 # One installer at a time: the signed OTA updater takes this same lock (mkdir is atomic in bash and
 # Node), so a manual install and an OTA install can never switch the active release concurrently.
 INSTALL_LOCK="/var/lib/dinodia-os-updater/install.lock.d"
@@ -147,23 +149,12 @@ acquire_install_lock() {
   if ! mkdir "$INSTALL_LOCK" 2>/dev/null; then
     local owner
     owner="$(cat "$INSTALL_LOCK/owner" 2>/dev/null || true)"
-    local lock_boot boot
-    lock_boot="$(cat "$INSTALL_LOCK/boot" 2>/dev/null || true)"
-    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
-    if [[ -n "$lock_boot" && -n "$boot" && "$lock_boot" != "$boot" ]]; then :
-    elif [[ ! "$owner" =~ ^[0-9]+$ ]] && (( $(date +%s) - $(stat -c %Y "$INSTALL_LOCK" 2>/dev/null || echo 0) < 60 )); then die "another installer is taking the update lock; retry shortly"
-    elif [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then die "another installer (pid $owner) holds the update lock; wait for it to finish"; fi
+    if [[ "$owner" =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then die "another installer (pid $owner) holds the update lock; wait for it to finish"; fi
     rm -rf -- "$INSTALL_LOCK"
     mkdir "$INSTALL_LOCK" 2>/dev/null || die "could not take the update lock"
   fi
-  cat /proc/sys/kernel/random/boot_id >"$INSTALL_LOCK/boot" 2>/dev/null || true
   echo "$$" >"$INSTALL_LOCK/owner"
 }
-# Taken before the staging directory exists, so updater retention can never remove a live installer's stage.
-acquire_install_lock
-trap 'rm -rf -- "$INSTALL_LOCK"' EXIT
-
-mkdir "$STAGE_DIR"
 
 cleanup_failed_install() {
   rm -rf -- "$INSTALL_LOCK" 2>/dev/null || true
@@ -244,6 +235,7 @@ cleanup_failed_install() {
   [[ -z "$AVAHI_CONFIG_ATOMIC_TMP" ]] || rm -f -- "$AVAHI_CONFIG_ATOMIC_TMP"
   rm -rf -- "$STAGE_DIR" 2>/dev/null || true
 }
+acquire_install_lock
 trap cleanup_failed_install EXIT
 
 cp -a "${candidate_files[@]/#/$APP_SOURCE/}" "$STAGE_DIR/"
