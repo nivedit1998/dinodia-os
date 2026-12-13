@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { createHub, hiveCredentialTransportAllowed } = require("../src/server");
+const { hiveRuntimeEvidence, createHub, hiveCredentialTransportAllowed } = require("../src/server");
 const { createOperatorSessionToken } = require("../src/auth/operatorSession");
 
 function mockIntegration() {
@@ -66,4 +66,35 @@ test("Hive credential endpoints require secure remote production transport and n
   assert.equal(disconnected.response.status, 200);
   assert.equal(disconnected.body.ok, true);
   await hub.stop();
+});
+
+// Guard for updaters that cannot provision a runtime: they only see health, so health itself must fail.
+for (const [label, configured, interpreter, expected] of [["configured without a runtime", true, false, false], ["configured with a runtime", true, true, true], ["unconfigured without a runtime", false, false, true]]) {
+  test(`health of a Hive Hub ${label} is ${expected ? "ok" : "not ok"}`, async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "dinodia-hive-health-"));
+    const hivePythonPath = path.join(directory, "python");
+    if (interpreter) await fs.writeFile(hivePythonPath, "");
+    const bridge = fakeHive();
+    if (configured) await bridge.connect({ username: "synthetic@example.test" });
+    const hub = createHub({
+      config: { nodeEnv: "development", hubId: "hive-health", hiveEnabled: true, hivePythonPath, dataDir: directory, dataFile: path.join(directory, "dinodia.json"), backupDir: path.join(directory, "backups"), staticDir: path.join(__dirname, "..", "public"), otbrUrl: "" },
+      mqttBridge: mockIntegration(), matterBridge: mockIntegration(), cloudflareTunnel: mockCloudflare(), hiveBridge: bridge,
+      platformSync: { start() {}, stop() {}, status() { return { configured: false }; } },
+    });
+    await new Promise((resolve) => hub.server.listen(0, "127.0.0.1", resolve));
+    try {
+      const health = await request(`http://127.0.0.1:${hub.server.address().port}`, "/api/health");
+      assert.equal(health.body.ok, expected);
+    } finally { await hub.stop(); }
+  });
+}
+
+test("Hive runtime evidence requires an installed interpreter and a poll by this process", () => {
+  const config = { hivePythonPath: process.execPath };
+  const now = Date.now();
+  const evidence = (status, extra = {}) => hiveRuntimeEvidence(status, config, { now, uptimeSeconds: 60, ...extra });
+  assert.deepEqual(evidence({ runtime: { worker: "running" }, lastSuccessfulPollAt: new Date(now - 1000).toISOString() }), { runtimeReady: true, polledSinceStart: true });
+  assert.deepEqual(evidence({ runtime: { worker: "stopped" }, lastSuccessfulPollAt: new Date(now - 3_600_000).toISOString() }), { runtimeReady: false, polledSinceStart: false });
+  assert.equal(evidence({}, { hasCredential: false }).runtimeReady, true);
+  assert.equal(hiveRuntimeEvidence({}, { hivePythonPath: "/nonexistent/python" }, { hasCredential: false }).runtimeReady, false);
 });
