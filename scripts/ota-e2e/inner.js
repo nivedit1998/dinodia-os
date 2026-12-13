@@ -44,8 +44,9 @@ const apply = async (envelope, authorization = "current") => {
   // Staging can outlast the control socket's idle limit. As the Hub app does, treat a dropped reply as
   // "still working", wait, and present the same offer again with a fresh lease.
   const send = async (request) => {
-    try { const reply = await socketCall(request); if (reply) return reply; } catch {}
-    const deadline = Date.now() + 240_000;
+    const reply = await socketCall(request, { timeoutMs: 6_000 });
+    if (!reply.pending && !reply.unavailable) return reply;
+    const deadline = Date.now() + 420_000;
     for (;;) {
       await sleep(1_000);
       const s = await status().catch(() => null);
@@ -305,7 +306,8 @@ async function waitHealthy(timeoutMs = 60_000) {
 
   await step("SAFE FORWARD RECOVERY after the rollback: a fresh newer release D installs and the revocation is still present", async () => {
     // Crash the root updater mid-install (SIGKILL), as a power cut would, then restart it as systemd would.
-    await apply(readEnvelope("D"));
+    let applyError = null;
+    const applying = apply(readEnvelope("D")).catch((error) => { applyError = error; }); // not awaited: interrupt it mid-activation
     const deadline = Date.now() + 240_000; let phase = null;
     while (Date.now() < deadline) { const s = readState(); phase = s.phase; if (["health_check", "probation"].includes(phase)) break; await sleep(250); }
     assert.ok(["health_check", "probation"].includes(phase), `reached an interruptible phase (${phase})`);
@@ -313,6 +315,7 @@ async function waitHealthy(timeoutMs = 60_000) {
     sh("rm", ["-f", "/run/e2e/dinodia-os-updater.service.pid"]);
     assert.equal(readState().phase === "active", false);
     sh("systemctl", ["start", "dinodia-os-updater.service"]);
+    await applying; assert.equal(applyError, null);
     const s = await settle("D after crash", { timeoutMs: 300_000 });
     assert.ok(["active", "rolled_back"].includes(s.phase), JSON.stringify(s));
     await waitHealthy();
