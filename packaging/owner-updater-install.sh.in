@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Replaces ONLY the root updater on Din Home 1 with the one in Hub 2.0.12
+# (source @COMMIT@, build @NEW@).
+# The household app, Store, identity, .env and trust policy are not touched and the app is not restarted.
+# The app itself moves to 2.0.12 afterwards, by a signed OTA wave.
+#
+# NOT YET APPROVED. Run only after Codex's review and the owner's go-ahead, with no update wave live.
+#
+# Supported starting points, and no others:
+#   app 2.0.9  (native-v2-5d5bc714157b247a57cfe0eb) with root updater native-v2-5d5bc714157b247a57cfe0eb
+#   app 2.0.11 (native-v2-9323b3a0dd513bd5d7b66f21) with root updater native-v2-5d5bc714157b247a57cfe0eb
+# If the new updater fails to start or verify, the installer restores and restarts the previous one.
+set -Eeuo pipefail
+umask 022
+NEW=@NEW@
+SHA=@SHA@
+# SHA-256 of the DER form of the release public key the Hub must already trust. This script never installs trust.
+# (The override exists so the unedited script can be rehearsed against a disposable key; sudo drops it.)
+TRUST_KEY_SHA=${DINODIA_EXPECTED_TRUST_KEY_SHA256:-@TRUST@}
+OLD_UPD=native-v2-5d5bc714157b247a57cfe0eb
+APP_209=native-v2-5d5bc714157b247a57cfe0eb
+APP_2011=native-v2-9323b3a0dd513bd5d7b66f21
+SOCK=/run/dinodia-os-updater/control.sock
+STATE_DIR=/var/lib/dinodia-os-updater
+LOCK=$STATE_DIR/install.lock.d
+POLICY=/etc/dinodia-os/updater-policy.json
+STORE=/var/lib/dinodia-os/dinodia.json
+
+refuse() { echo "$1; nothing changed" >&2; exit 1; }
+[[ $(id -u) == 0 ]] || refuse "run with sudo"
+[[ $(hostname) == din-home-001 ]] || refuse "this is not Din Home 1"
+[[ -d $STATE_DIR && $(stat -c '%u:%a' "$STATE_DIR") == 0:700 ]] || refuse "the updater state folder is missing or not root-only"
+packet=${DINODIA_PACKET_DIR:-/home/dinodia/dinodia-updater-212}
+
+# Scratch that only this run owns. Nothing outside it is ever deleted by this script.
+install -d -o root -g root -m 0700 "$STATE_DIR/scratch"
+scratch=$(mktemp -d "$STATE_DIR/scratch/owner-install.XXXXXX")
+holder=""
+cleanup() {
+  if [[ -n $holder ]]; then node "$scratch/source/src/updater/installLock.js" release "$LOCK" "$holder" || echo "note: the install lock was not released" >&2; fi
+  rm -rf -- "$scratch"
+}
+trap cleanup EXIT
+install -m 0600 "$packet/artifact.tar.gz" "$scratch/artifact.tar.gz"
+printf '%s  %s\n' "$SHA" "$scratch/artifact.tar.gz" | sha256sum -c - >/dev/null 2>&1 || refuse "the artifact checksum does not match"
+install -d -m 0755 "$scratch/source"
+tar --no-same-owner --no-same-permissions -xzf "$scratch/artifact.tar.gz" -C "$scratch/source" --exclude='./node_modules' --exclude='node_modules' --exclude='./hive-wheelhouse' --exclude='hive-wheelhouse'
+fingerprint=$(node -e 'process.stdout.write(require(process.argv[1]).packageSourceFingerprint(process.argv[2]))' "$scratch/source/src/updater/service.js" "$scratch/source")
+[[ $fingerprint == "$NEW" ]] || refuse "the artifact is build $fingerprint, not $NEW"
+
+# The same lock the updater and the installers use. Everything below is checked and changed while it is held.
+holder=$(node "$scratch/source/src/updater/installLock.js" acquire "$LOCK" "$$") || refuse "another installer or update holds the update lock"
+
+app=$(basename "$(readlink -f /opt/dinodia-os)")
+[[ $app == "$APP_209" || $app == "$APP_2011" ]] || refuse "the Hub app is $app, not 2.0.9 or 2.0.11"
+upd=$(readlink -f /usr/lib/dinodia-os-updater/current)
+[[ $upd == /usr/lib/dinodia-os-updater/releases/$OLD_UPD ]] || refuse "the updater is $(basename "$upd"), not $OLD_UPD"
+[[ -f $POLICY && ! -L $POLICY && $(stat -c '%U:%a' "$POLICY") == root:600 ]] || refuse "the updater trust policy is not a root-owned protected file"
+trusted=$(node -e 'const c=require("node:crypto");const p=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));if(p.enabled!==true)process.exit(1);process.stdout.write(c.createHash("sha256").update(c.createPublicKey(p.releaseSigningPublicKey).export({type:"spki",format:"der"})).digest("hex"))' "$POLICY") \
+  || refuse "signed updates are not provisioned on this Hub"
+[[ $trusted == "$TRUST_KEY_SHA" ]] || refuse "the Hub trusts a different release key"
+[[ -f $STORE && ! -L $STORE ]] || refuse "the household Store was not found"
+
+status() {
+  node -e 'const n=require("node:net");let b="";const s=n.createConnection(process.argv[1]);s.setTimeout(5000,()=>process.exit(1));s.on("error",()=>process.exit(1));s.on("connect",()=>s.write(JSON.stringify({operation:"status"})+"\n"));s.on("data",c=>{b+=c;const i=b.indexOf("\n");if(i<0)return;const r=JSON.parse(b.slice(0,i));if(!r.ok)process.exit(1);const t=r.status;process.stdout.write(JSON.stringify({trustState:t.trustState,releaseId:t.updater&&t.updater.releaseId,phase:t.phase,busy:t.busy,manualRecovery:t.manualRecovery,activeReleaseVersion:t.activeReleaseVersion})+"\n");s.destroy()})' "$SOCK"
+}
+before="$(status)" || refuse "the running updater did not answer"
+echo "BEFORE app=$app updater=$before"
+node -e 'const s=JSON.parse(process.argv[1]);process.exit(s.trustState==="ready"&&s.releaseId===process.argv[2]&&!s.busy&&!s.manualRecovery&&["idle","failed","active","staged"].includes(s.phase)?0:1)' "$before" "$OLD_UPD" \
+  || refuse "the updater is not ready and idle on $OLD_UPD"
+configured=$(node -e 'try{const s=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));process.stdout.write(s.integrations&&s.integrations.hive&&s.integrations.hive.configured?"yes":"no")}catch{process.stdout.write("unknown")}' "$STORE")
+venv=no; python3 -c 'import venv, ensurepip' >/dev/null 2>&1 && venv=yes
+echo "HIVE configured=$configured python-venv=$venv"
+
+app_pid=$(systemctl show -p MainPID --value dinodia-os.service)
+[[ $app_pid -gt 0 ]] || refuse "the household app is not running"
+preserved() { { sha256sum "$POLICY" /etc/dinodia-os/identity/* /opt/dinodia-os/.env; readlink -f /opt/dinodia-os; ls /opt/dinodia-os-releases; } | sha256sum; }
+kept=$(preserved)
+
+DINODIA_EXPECTED_UPDATER_TRUST=ready bash "$scratch/source/scripts/install-updater-service.sh" "$scratch/source" "$NEW"
+
+[[ $(readlink -f /usr/lib/dinodia-os-updater/current) == /usr/lib/dinodia-os-updater/releases/$NEW ]] || { echo "CHECK FAILED: the updater pointer is not $NEW" >&2; exit 1; }
+[[ -d /usr/lib/dinodia-os-updater/releases/$OLD_UPD ]] || { echo "CHECK FAILED: the previous updater was not kept" >&2; exit 1; }
+[[ $(systemctl show -p MainPID --value dinodia-os.service) == "$app_pid" ]] || { echo "CHECK FAILED: the household app restarted during the install" >&2; exit 1; }
+[[ $(preserved) == "$kept" ]] || { echo "CHECK FAILED: trust, identity, settings or installed app releases changed" >&2; exit 1; }
+[[ -f $STORE ]] || { echo "CHECK FAILED: the household Store is missing" >&2; exit 1; }
+after="$(status)"
+echo "AFTER updater=$after"
+node -e 'const s=JSON.parse(process.argv[1]);process.exit(s.trustState==="ready"&&s.releaseId===process.argv[2]&&!s.busy&&!s.manualRecovery?0:1)' "$after" "$NEW" \
+  || { echo "CHECK FAILED: updater status after install is not as expected" >&2; exit 1; }
+echo HUB_212_UPDATER_OK "$NEW"
