@@ -8,7 +8,7 @@
 //   * immutable release directories named native-v2-<24 hex> directly under the release root,
 //   * installer `previous-*` SYMLINKS that point at a release being removed (never a previous-*
 //     directory, which may be a preserved legacy tree),
-//   * abandoned `.stage-*` directories (callers hold the install lock),
+//   * abandoned staging directories with an exact installer/updater name (callers hold the install lock),
 //   * root-owned updater copies named native-v2-<24 hex> under the updater release root.
 // It never touches the live household Store, identity, configuration, environment files, store
 // backups, the download cache, or anything it cannot positively identify. Symlinks are never
@@ -25,6 +25,9 @@ function canonicalRoot(root) {
   try { return fs.realpathSync(resolved); } catch { return resolved; }
 }
 const PREVIOUS_LINK = /^previous-\d{8}T\d{6}Z-\d+$/;
+// Exactly the staging names the updater (.stage-<id>-XXXXXX), the updater installer (.stage-<id>.XXXXXX)
+// and the application installer (.staging-<id>-<pid>) create.
+const STAGE_NAME = /^\.stag(?:e|ing)-native-v2-[a-f0-9]{24}[.-][A-Za-z0-9]{1,12}$/;
 
 function realDirectoryUnder(root, name) {
   const target = path.join(root, name);
@@ -80,7 +83,7 @@ function planRetention({ releaseRoot, keep = [], keepAllReleases = false, update
       const target = linkTargetName(root, name);
       // Only a symlink that points at a release we remove, or at nothing at all, is installer bookkeeping we may clear.
       if (target && !target.outside && (keepAllReleases ? !realDirectoryUnder(root, target.name) : (!protect.has(target.name) || !realDirectoryUnder(root, target.name)))) remove.push({ kind: "previous-link", path: path.join(root, name), name });
-    } else if ((name.startsWith(".stage-") || name.startsWith(".staging-")) && realDirectoryUnder(root, name)) {
+    } else if (STAGE_NAME.test(name) && realDirectoryUnder(root, name)) {
       remove.push({ kind: "stage", path: path.join(root, name), name });
     }
   }
@@ -91,7 +94,7 @@ function planRetention({ releaseRoot, keep = [], keepAllReleases = false, update
     try { unames = fs.readdirSync(uroot); } catch { unames = []; }
     for (const name of unames) {
       if (RELEASE_NAME.test(name) && !ukeep.has(name) && realDirectoryUnder(uroot, name)) remove.push({ kind: "updater-release", path: path.join(uroot, name), name });
-      else if ((name.startsWith(".stage-") || name.startsWith(".staging-")) && realDirectoryUnder(uroot, name)) remove.push({ kind: "updater-stage", path: path.join(uroot, name), name });
+      else if (STAGE_NAME.test(name) && realDirectoryUnder(uroot, name)) remove.push({ kind: "updater-stage", path: path.join(uroot, name), name });
     }
   }
   return { keep: [...protect], updaterKeep: [...updaterKeep], remove };

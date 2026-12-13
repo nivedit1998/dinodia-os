@@ -89,6 +89,27 @@ policy=/etc/dinodia-os/updater-policy.json
 install -d -o root -g root -m 0700 /var/lib/dinodia-os-updater
 install -d -o root -g root -m 0755 "$root" "$release_root"
 [[ ! -e "$release" ]] || { echo "The immutable updater release identity already exists; inspect it before retrying." >&2; exit 1; }
+# Hold the shared install lock (unless the application installer that called us already does), so updater
+# retention or recovery can never run against a half-installed updater.
+install_lock=/var/lib/dinodia-os-updater/install.lock.d
+lock_taken=0
+release_install_lock() { if [[ "$lock_taken" -eq 1 ]]; then rm -rf -- "$install_lock"; lock_taken=0; fi; }
+lock_owner="$(cat "$install_lock/owner" 2>/dev/null || true)"
+if [[ "$lock_owner" != "$PPID" ]]; then
+  if ! mkdir "$install_lock" 2>/dev/null; then
+    lock_boot="$(cat "$install_lock/boot" 2>/dev/null || true)"
+    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
+    if [[ -z "$lock_boot" || -z "$boot" || "$lock_boot" == "$boot" ]]; then
+      if [[ ! "$lock_owner" =~ ^[0-9]+$ ]] || kill -0 "$lock_owner" 2>/dev/null; then echo "Another installer or update holds the update lock; nothing was changed." >&2; exit 1; fi
+    fi
+    rm -rf -- "$install_lock"
+    mkdir "$install_lock" 2>/dev/null || { echo "Could not take the update lock." >&2; exit 1; }
+  fi
+  lock_taken=1
+  cat /proc/sys/kernel/random/boot_id >"$install_lock/boot" 2>/dev/null || true
+  echo "$$" >"$install_lock/owner"
+  trap release_install_lock EXIT
+fi
 stage="$(mktemp -d "$release_root/.stage-$build_id.XXXXXX")"
 backup="$(mktemp -d /var/lib/dinodia-os-updater-install.XXXXXX)"
 old_link=""
@@ -109,6 +130,7 @@ if systemctl is-active --quiet dinodia-os-updater.service >/dev/null 2>&1; then
   old_pid="$(main_pid)"
   if old_status="$(updater_status)" && node -e 'process.exit(JSON.parse(process.argv[1]).busy === true ? 0 : 1)' "$old_status"; then
     rm -rf -- "$stage" "$backup"
+    release_install_lock
     echo "The running updater reports an update attempt in progress; nothing was changed. Retry when it is idle." >&2
     exit 1
   fi
@@ -116,6 +138,7 @@ fi
 
 restore() {
   local result=$?
+  trap release_install_lock EXIT
   if [[ "$complete" -eq 1 ]]; then
     [[ -z "$stage" ]] || rm -rf -- "$stage"
     [[ -z "$backup" ]] || rm -rf -- "$backup"

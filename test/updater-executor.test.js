@@ -772,6 +772,7 @@ test("disk stays bounded: after a commit only the running release and its predec
   };
   const old = [releaseId(90), releaseId(91), releaseId(92), releaseId(93)];
   old.forEach((id, i) => sealed(id, (old.length - i) * 1000)); // 93 is the newest of the old ones
+  fs.mkdirSync(path.join(f.releaseRoot, `.stage-${releaseId(9)}-Ab12Cd`), { recursive: true });
   fs.mkdirSync(path.join(f.releaseRoot, ".stage-leftover"), { recursive: true });
   fs.mkdirSync(path.join(f.releaseRoot, "not-a-release"), { recursive: true });
   const id = releaseId(2);
@@ -781,7 +782,8 @@ test("disk stays bounded: after a commit only the running release and its predec
   assert.ok(left.includes(f.oldId), "predecessor kept");
   // Owner retention decision (4 Dec 2026): running release + ONE previous release only.
   for (const gone of [releaseId(90), releaseId(91), releaseId(92), releaseId(93)]) assert.equal(left.includes(gone), false, `${gone} pruned`);
-  assert.equal(left.includes(".stage-leftover"), false, "leftover staging removed");
+  assert.equal(left.includes(`.stage-${releaseId(9)}-Ab12Cd`), false, "leftover staging removed");
+  assert.ok(left.includes(".stage-leftover"), "a directory the updater cannot positively identify is kept");
   assert.ok(left.includes("not-a-release"), "unknown directories are never touched");
 });
 
@@ -972,3 +974,227 @@ test("interrupted staging is cleaned up on restart without touching the running 
   assert.ok(left.includes(id) && left.includes(f.oldId), "running release and rollback target kept");
   assert.equal(f.activeBuild(), id);
 });
+
+// ---- doc 15.ae: recovery commit, install lock and bounded maintenance ---------------------------
+
+const powerLoss = () => Object.assign(new Error("power loss"), { simulatedPowerLoss: true });
+function crashable(t, options = {}) {
+  const hook = { at: null };
+  const f = fixture(t, { ...options, onPersist: (phase) => { if (hook.at === phase) { hook.at = null; throw powerLoss(); } } });
+  const lockDir = path.join(path.dirname(f.statePath), "install.lock.d");
+  const offer = (id, version, attempt, sequence, extra = {}) => f.envelope(id, version, attempt, f.artifactFor(id), { sequence, ...extra });
+  const releases = () => fs.readdirSync(f.releaseRoot).filter((n) => /^native-v2-/.test(n)).sort();
+  return { f, hook, lockDir, offer, releases };
+}
+function holdLock(lockDir, pid, boot = null) {
+  fs.mkdirSync(lockDir, { recursive: true });
+  if (pid !== null) fs.writeFileSync(path.join(lockDir, "owner"), `${pid}\n`);
+  if (boot) fs.writeFileSync(path.join(lockDir, "boot"), `${boot}\n`);
+}
+function livingProcess(t) {
+  const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+  t.after(() => child.kill("SIGKILL"));
+  return child;
+}
+const A = releaseId(1); const B = releaseId(2); const C = releaseId(3);
+
+for (const crashAt of ["health_check", "probation"]) {
+  test(`power loss after the switch (${crashAt}): recovery commits the same record as a normal activation and pruning keeps C and B, never an older installer link`, async (t) => {
+    const { f, hook, offer, releases } = crashable(t);
+    assert.equal((await f.executor.execute(offer(B, "4.1.0", "attempt-00000001", 1))).ok, true);
+    fs.symlinkSync(path.join(f.releaseRoot, A), path.join(f.releaseRoot, "previous-20260101T000000Z-1")); // an older manual-install link to A
+    const next = offer(C, "4.2.0", "attempt-00000002", 2);
+    hook.at = crashAt;
+    await assert.rejects(f.executor.execute(next), { simulatedPowerLoss: true });
+    assert.equal(f.activeBuild(), C);
+    const intent = f.state().intent;
+    assert.deepEqual([intent.releaseId, intent.previousReleaseId, intent.attemptId, intent.sequence], [C, B, "attempt-00000002", 2]);
+    assert.match(intent.manifestDigest, /^[a-f0-9]{64}$/);
+    const store = f.readStore();
+    const rebooted = f.build();
+    assert.deepEqual(await rebooted.recoverInterruptedAttempt(), { ok: true, recovered: true });
+    const state = f.state();
+    assert.equal(state.phase, "active");
+    assert.deepEqual(state.activeRelease, { releaseId: C, releaseVersion: "4.2.0", manifestDigest: intent.manifestDigest });
+    assert.deepEqual(state.retainedRollback, { activeReleaseId: C, rollbackReleaseId: B });
+    assert.ok(state.usedAttemptIds.some((e) => e.attemptId === "attempt-00000002"), "the attempt is consumed");
+    assert.equal(state.highWatermarkSequence, 2);
+    assert.equal(state.intent, null);
+    assert.deepEqual(releases(), [B, C].sort(), "the actual predecessor survives; A is pruned");
+    const after = f.readStore(); // the recovered candidate is live, so the household may have written again
+    for (const key of ["commands", "revocations"]) for (const value of store[key]) assert.ok(after[key].includes(value), `${key} keeps ${value}`);
+    assert.equal(after.identity.serial, store.identity.serial);
+    assert.equal((await f.build().recoverInterruptedAttempt()).recovered, false, "repeating recovery changes nothing");
+    assert.equal((await rebooted.execute(next)).idempotent, true);
+    // Low space: pruning under pressure must still keep the running release and B.
+    const tight = f.build();
+    tight.limits.minimumExpandedEstimateBytes = Number.MAX_SAFE_INTEGER / 4; tight.limits.expandedBytes = Number.MAX_SAFE_INTEGER / 2;
+    const deferred = await tight.execute(offer(releaseId(4), "4.3.0", "attempt-00000003", 3));
+    assert.equal(deferred.reason, "insufficient_space");
+    assert.deepEqual(releases(), [B, C].sort());
+  });
+}
+
+test("state left by an older updater (switched, commit never recorded) keeps its real predecessor, not the installer's older link", async (t) => {
+  const { f, offer, releases } = crashable(t);
+  assert.equal((await f.executor.execute(offer(B, "4.1.0", "attempt-00000001", 1))).ok, true);
+  assert.equal((await f.executor.execute(offer(C, "4.2.0", "attempt-00000002", 2))).ok, true);
+  fs.mkdirSync(path.join(f.releaseRoot, releaseId(9)));
+  fs.symlinkSync(path.join(f.releaseRoot, releaseId(9)), path.join(f.releaseRoot, "previous-20260101T000000Z-1"));
+  const legacy = f.state(); delete legacy.retainedRollback; delete legacy.intent;
+  fs.writeFileSync(f.statePath, JSON.stringify(legacy));
+  const tight = f.build();
+  tight.limits.minimumExpandedEstimateBytes = Number.MAX_SAFE_INTEGER / 4; tight.limits.expandedBytes = Number.MAX_SAFE_INTEGER / 2;
+  await tight.execute(offer(releaseId(4), "4.3.0", "attempt-00000003", 3));
+  assert.deepEqual(releases(), [B, C].sort());
+});
+
+test("while a manual installer holds the lock, recovery and new offers change nothing; recovery runs once it is released", async (t) => {
+  const { f, hook, lockDir, offer } = crashable(t);
+  hook.at = "activating"; // crash after the intent is durable and before the link moves
+  await assert.rejects(f.executor.execute(offer(B, "4.1.0", "attempt-00000001", 1)), { simulatedPowerLoss: true });
+  const leftover = path.join(f.releaseRoot, `.stage-${releaseId(7)}-Ab12Cd`);
+  fs.mkdirSync(leftover);
+  const owner = livingProcess(t);
+  holdLock(lockDir, owner.pid);
+  const before = fs.readFileSync(f.statePath, "utf8");
+  const calls = { ...f.calls };
+  const rebooted = f.build();
+  assert.deepEqual(await rebooted.recoverInterruptedAttempt(), { ok: true, recovered: false, pending: true, code: "INSTALLER_CONFLICT" });
+  assert.equal((await rebooted.execute(offer(C, "4.2.0", "attempt-00000002", 2))).code, "INSTALLER_CONFLICT");
+  assert.equal(fs.readFileSync(f.statePath, "utf8"), before, "state untouched");
+  assert.deepEqual([f.calls.stop, f.calls.start], [calls.stop, calls.start], "no service action");
+  assert.equal(fs.readlinkSync(f.currentLink), f.oldRelease);
+  assert.ok(fs.existsSync(leftover) && fs.existsSync(path.join(lockDir, "owner")), "nothing deleted");
+  owner.kill("SIGKILL");
+  await new Promise((resolve) => owner.once("exit", resolve));
+  assert.equal((await rebooted.recoverInterruptedAttempt()).recovered, true);
+  assert.equal(f.state().phase, "rolled_back");
+  assert.equal(fs.existsSync(lockDir), false);
+});
+
+test("a held lock does not consume a new offer, and only a provably stale lock is taken over", async (t) => {
+  const { f, lockDir, offer } = crashable(t);
+  const next = offer(B, "4.1.0", "attempt-00000001", 1);
+  const owner = livingProcess(t);
+  const boot = () => { const e = f.build(); e.bootId = () => "boot-now"; return e; };
+  for (const [pid, lockBoot] of [[owner.pid, "boot-now"], [null, null]]) {
+    holdLock(lockDir, pid, lockBoot);
+    assert.equal((await boot().execute(next)).code, "INSTALLER_CONFLICT", "live owner, or a lock still being written");
+    assert.equal(fs.existsSync(f.statePath) ? f.state().usedAttemptIds.length : 0, 0);
+    fs.rmSync(lockDir, { recursive: true, force: true });
+  }
+  holdLock(lockDir, owner.pid, "boot-before"); // the pid was reused after a reboot
+  assert.equal((await boot().execute(next)).ok, true);
+  assert.equal(f.activeBuild(), B);
+});
+
+test("an updater or manual-installer interruption during staging is cleaned under the lock, touching only exact staging names", async (t) => {
+  const { f, hook, offer } = crashable(t);
+  hook.at = "verifying";
+  await assert.rejects(f.executor.execute(offer(B, "4.1.0", "attempt-00000001", 1)), { simulatedPowerLoss: true });
+  const outside = path.join(f.root, "outside"); fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, "keep"), "1");
+  const stale = `.stage-${releaseId(7)}-Ab12Cd`;
+  fs.mkdirSync(path.join(f.releaseRoot, stale));
+  fs.symlinkSync(outside, path.join(f.releaseRoot, `.staging-${releaseId(8)}-123`));
+  for (const name of [".stage-notes", "operator-files"]) fs.mkdirSync(path.join(f.releaseRoot, name));
+  await f.build().recoverInterruptedAttempt();
+  const left = fs.readdirSync(f.releaseRoot);
+  assert.equal(left.includes(stale), false);
+  for (const kept of [`.staging-${releaseId(8)}-123`, ".stage-notes", "operator-files", A]) assert.ok(left.includes(kept), kept);
+  assert.ok(fs.existsSync(path.join(outside, "keep")));
+});
+
+test("maintenance is bounded: a stop that overruns switches nothing, restarts the predecessor once and cannot loop", async (t) => {
+  const clock = { now: fixedNow, monotonic: 1_000 };
+  const { f, offer } = crashable(t, { clock });
+  let stops = 0;
+  f.executor.stopService = async () => { stops += 1; clock.monotonic += 11 * 60_000; };
+  const next = offer(B, "4.1.0", "attempt-00000001", 1);
+  const result = await f.executor.execute(next);
+  assert.equal(result.code, "MAINTENANCE_BOUND_EXCEEDED");
+  assert.equal(f.activeBuild(), A);
+  assert.equal(f.state().phase, "failed");
+  assert.equal((await f.executor.execute(next)).code, "MANIFEST_REPLAYED");
+  assert.equal(stops, 1);
+});
+
+test("a slow stop that outlives the install window defers without switching", async (t) => {
+  const clock = { now: fixedNow };
+  const { f, offer } = crashable(t, { clock });
+  const window = { timeZone: "UTC", startMinute: 11 * 60, endMinute: 12 * 60 + 1 };
+  f.executor.stopService = async () => { clock.now = fixedNow + 5 * 60_000; };
+  const next = offer(B, "4.1.0", "attempt-00000001", 1, { activation: { notBefore: "2026-10-04T10:00:00Z", jitterSeconds: 0, window } });
+  const result = await f.executor.execute(next);
+  assert.equal(f.activeBuild(), A);
+  assert.equal(result.reason ?? f.state().staged?.reason, "awaiting_current_authorization");
+  assert.equal(f.state().intent, null);
+});
+
+test("repeated crashes while stopping the app cannot stop it without limit", async (t) => {
+  const { f, hook, offer } = crashable(t);
+  const next = offer(B, "4.1.0", "attempt-00000001", 1);
+  for (let i = 0; i < 3; i += 1) {
+    hook.at = "maintenance";
+    const executor = f.build();
+    await executor.recoverInterruptedAttempt();
+    hook.at = "maintenance";
+    await assert.rejects(executor.execute(next), { simulatedPowerLoss: true });
+  }
+  const last = f.build();
+  await last.recoverInterruptedAttempt();
+  const stops = f.calls.stop;
+  const result = await last.execute(next);
+  assert.equal(result.code, "ACTIVATION_ADMISSIONS_EXHAUSTED", JSON.stringify(result));
+  assert.equal(f.calls.stop, stops);
+  assert.equal(f.activeBuild(), A);
+});
+
+test("recovery that cannot prove what runs, or has nothing to return to, asks for manual recovery and leaves the Store", async (t) => {
+  for (const scenario of ["unknown-unhealthy", "predecessor-missing", "unhealthy-candidate-incompatible-store"]) {
+    await t.test(scenario, async (inner) => {
+      const { f, hook, offer } = crashable(inner);
+      hook.at = "health_check";
+      await assert.rejects(f.executor.execute(offer(B, "4.1.0", "attempt-00000001", 1)), { simulatedPowerLoss: true });
+      const rebooted = f.build();
+      if (scenario === "unknown-unhealthy") {
+        const other = path.join(f.releaseRoot, releaseId(5)); fs.mkdirSync(other);
+        fs.writeFileSync(path.join(other, "BUILD.json"), JSON.stringify({ buildId: releaseId(5), packageVersion: "9.0.0", mode: "native-v2" }));
+        fs.unlinkSync(f.currentLink); fs.symlinkSync(other, f.currentLink);
+        rebooted.healthCheck = async () => ({ ok: false });
+      } else {
+        rebooted.healthCheck = async () => ({ ok: false });
+        if (scenario === "predecessor-missing") fs.rmSync(f.oldRelease, { recursive: true, force: true });
+        else rebooted.rollbackStoreCheck = async () => ({ ok: false });
+      }
+      const store = f.readStore();
+      const linked = fs.readlinkSync(f.currentLink);
+      const result = await rebooted.recoverInterruptedAttempt();
+      assert.deepEqual([result.ok, result.manualRecovery], [true, true]);
+      assert.equal(f.state().phase, "manual_recovery");
+      assert.equal(rebooted.status().manualRecovery, true);
+      assert.equal(fs.readlinkSync(f.currentLink), linked, "the pointer is not moved");
+      assert.deepEqual(f.readStore(), store);
+      if (scenario === "unhealthy-candidate-incompatible-store") {
+        assert.deepEqual(f.state().retainedRollback, { activeReleaseId: B, rollbackReleaseId: A });
+        assert.equal(f.state().activeRelease.releaseId, B);
+      }
+    });
+  }
+});
+
+test("a manual install made after the interruption is accepted only when it proves healthy", async (t) => {
+  const { f, hook, offer } = crashable(t);
+  hook.at = "health_check";
+  await assert.rejects(f.executor.execute(offer(B, "4.1.0", "attempt-00000001", 1)), { simulatedPowerLoss: true });
+  const manual = releaseId(5);
+  const dir = path.join(f.releaseRoot, manual); fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, "BUILD.json"), JSON.stringify({ buildId: manual, packageVersion: "9.0.0", mode: "native-v2" }));
+  fs.unlinkSync(f.currentLink); fs.symlinkSync(dir, f.currentLink);
+  const rebooted = f.build();
+  rebooted.healthCheck = async (id) => ({ ok: true, mode: "native-v2", buildId: id });
+  assert.equal((await rebooted.recoverInterruptedAttempt()).recovered, true);
+  assert.equal(f.state().activeRelease.releaseId, manual);
+  assert.equal(f.state().lastAttempt.result, "superseded_by_manual_install");
+});
+

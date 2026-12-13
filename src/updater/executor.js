@@ -23,6 +23,12 @@ const DEFAULT_LIMITS = Object.freeze({
   clockSkewMs: 5 * 60_000,
   guardedBackups: 2,
   burnedReleases: 32,
+  // Maintenance admission (the pre-stop check) is the point of no return for Pause/Stop. It is bounded:
+  // if stopping and backing up takes longer than this, nothing is switched and the attempt ends.
+  maintenanceBoundMs: 10 * 60_000,
+  admissionsPerAttempt: 3,
+  // A lock directory without a readable owner is another installer between mkdir and write.
+  lockOwnerGraceMs: 60_000,
   // Staging needs room for the archive, its extraction and the store snapshot. Releases expand
   // roughly 14x; the estimate is bounded by expandedBytes and never below this floor.
   expansionFactor: 16,
@@ -339,6 +345,7 @@ class NativeReleaseExecutor {
     onPersist = null,
     updaterReleaseRoot = null,
     updaterCurrentLink = null,
+    bootId = () => { try { return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { return null; } },
   } = {}) {
     if (!policy || !releaseRoot || !currentLink || !statePath || !envPath || !dataFile
       || typeof fetchImpl !== "function" || typeof preflight !== "function"
@@ -374,7 +381,9 @@ class NativeReleaseExecutor {
     // Root-owned updater copies (installed only by the manual installer). Retention keeps the one in use.
     this.updaterReleaseRoot = updaterReleaseRoot ? path.resolve(updaterReleaseRoot) : null;
     this.updaterCurrentLink = updaterCurrentLink ? path.resolve(updaterCurrentLink) : null;
+    this.bootId = bootId;
     this.busy = false;
+    this.recoveryPending = false;
     this.state = this.#readState();
     this.#seedActiveReleaseFromCurrentBuild();
   }
@@ -497,20 +506,45 @@ class NativeReleaseExecutor {
 
   #downloadDir() { return path.join(this.releaseRoot, ".downloads"); }
 
-  /** Cross-process install lock shared with the manual installer (mkdir is atomic in both Node and bash). */
+  /**
+   * Cross-process install lock shared with the manual installers (mkdir is atomic in both Node and bash).
+   * Stale means PROVABLY dead: the owner pid is gone, or the lock was taken before this boot.
+   */
   #acquireLock() {
     fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
     const lock = path.join(path.dirname(this.statePath), "install.lock.d");
-    const claim = () => { fs.mkdirSync(lock, { mode: 0o700 }); fs.writeFileSync(path.join(lock, "owner"), `${process.pid}\n`, { mode: 0o600 }); };
+    const conflict = () => Object.assign(new Error("Another installer holds the update lock"), { code: "INSTALLER_CONFLICT" });
+    const read = (directory, name) => { try { return fs.readFileSync(path.join(directory, name), "utf8").trim(); } catch { return ""; } };
+    const boot = this.bootId();
+    const claim = () => {
+      fs.mkdirSync(lock, { mode: 0o700 });
+      if (boot) fs.writeFileSync(path.join(lock, "boot"), `${boot}\n`, { mode: 0o600 });
+      fs.writeFileSync(path.join(lock, "owner"), `${process.pid}\n`, { mode: 0o600 });
+    };
     try { claim(); } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      let owner = 0;
-      try { owner = Number(fs.readFileSync(path.join(lock, "owner"), "utf8").trim()); } catch {}
-      let alive = false;
-      if (Number.isSafeInteger(owner) && owner > 0 && owner !== process.pid) { try { process.kill(owner, 0); alive = true; } catch (killError) { alive = killError.code === "EPERM"; } }
-      if (alive) throw Object.assign(new Error("Another installer holds the update lock"), { code: "INSTALLER_CONFLICT" });
-      fs.rmSync(lock, { recursive: true, force: true });
-      claim();
+      const ownerText = read(lock, "owner");
+      const owner = Number(ownerText);
+      const lockBoot = read(lock, "boot");
+      if (!(boot && lockBoot && lockBoot !== boot)) {
+        if (!Number.isSafeInteger(owner) || owner <= 0) {
+          let age = 0;
+          try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch {}
+          if (age < this.limits.lockOwnerGraceMs) throw conflict();
+        } else if (owner !== process.pid) {
+          let alive = false;
+          try { process.kill(owner, 0); alive = true; } catch (killError) { alive = killError.code === "EPERM"; }
+          if (alive) throw conflict();
+        }
+      }
+      // Move the stale lock aside first, and only discard it if it is still the one judged stale.
+      const aside = `${lock}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+      try { fs.renameSync(lock, aside); } catch (renameError) { if (renameError.code !== "ENOENT") throw renameError; }
+      if (fs.existsSync(aside)) {
+        if (read(aside, "owner") !== ownerText) { try { fs.renameSync(aside, lock); } catch {} throw conflict(); }
+        fs.rmSync(aside, { recursive: true, force: true });
+      }
+      try { claim(); } catch (claimError) { if (claimError.code === "EEXIST") throw conflict(); throw claimError; }
     }
     return () => { try { fs.rmSync(lock, { recursive: true, force: true }); } catch {} };
   }
@@ -702,6 +736,12 @@ class NativeReleaseExecutor {
     const recorded = this.state.retainedRollback;
     if (recorded && recorded.activeReleaseId === activeId && RELEASE_ID.test(String(recorded.rollbackReleaseId || ""))
       && recorded.rollbackReleaseId !== activeId && this.#isReleaseDir(recorded.rollbackReleaseId)) return recorded.rollbackReleaseId;
+    // This updater switched to the running release but never recorded its commit (an interrupted attempt,
+    // or state written by an older updater). The installer's links are older than that switch: never use them.
+    if (this.state.candidateBuildId === activeId) {
+      const previous = String(this.state.previousBuildId || "");
+      return RELEASE_ID.test(previous) && previous !== activeId && this.#isReleaseDir(previous) ? previous : null;
+    }
     return installerRollbackTarget(this.releaseRoot, activeId);
   }
 
@@ -779,11 +819,20 @@ class NativeReleaseExecutor {
    * a verified release is only staged and reported as deferred.
    */
   async execute(envelope, { authorization = "none" } = {}) {
-    if (this.busy || IN_FLIGHT.includes(this.state.phase)) {
-      return { ok: false, code: "UPDATE_ALREADY_RUNNING", status: this.status() };
+    if (this.busy) return { ok: false, code: "UPDATE_ALREADY_RUNNING", status: this.status() };
+    if (this.recoveryPending || this.needsRecovery()) {
+      let recovered = null;
+      try { recovered = await this.recoverInterruptedAttempt(); } catch { recovered = null; }
+      if (!recovered?.ok || recovered.pending) return { ok: false, code: recovered?.pending ? "INSTALLER_CONFLICT" : "RECOVERY_PENDING", status: this.status() };
+      if (this.busy) return { ok: false, code: "UPDATE_ALREADY_RUNNING", status: this.status() };
     }
-    this.busy = true;
+    if (IN_FLIGHT.includes(this.state.phase)) return { ok: false, code: "UPDATE_ALREADY_RUNNING", status: this.status() };
+    // Every durable write and deletion below happens under the shared install lock. A held lock changes
+    // nothing and consumes nothing: the next poll simply offers the same release again.
     let releaseLock = null;
+    try { releaseLock = this.#acquireLock(); }
+    catch (error) { return { ok: false, code: error.code === "INSTALLER_CONFLICT" ? "INSTALLER_CONFLICT" : "UPDATE_FAILED", status: this.status() }; }
+    this.busy = true;
     let stagePath = null;
     let payload = null;
     let attemptId = null;
@@ -813,7 +862,6 @@ class NativeReleaseExecutor {
       const previous = this.#activeTarget();
       if (!previous) throw Object.assign(new Error("No current release exists to recover"), { code: "PREVIOUS_RELEASE_UNAVAILABLE" });
       if (previous.kind !== "symlink") return { ok: false, code: "OTA_PREDECESSOR_LAYOUT_UNSUPPORTED", status: this.status() };
-      releaseLock = this.#acquireLock();
       releasePath = path.join(this.releaseRoot, payload.releaseId);
       // Platform rejects an attempt whose reported phase moves backwards or leaves a terminal
       // phase. A retried transfer is therefore reported under a fresh, derived attempt id
@@ -911,7 +959,8 @@ class NativeReleaseExecutor {
     if (staged?.releaseId && safeComponent(staged.releaseId)) {
       const target = path.join(this.releaseRoot, staged.releaseId);
       const active = this.state.activeRelease?.releaseId;
-      if (staged.releaseId !== active && fs.existsSync(target)) {
+      const linked = (() => { try { return path.basename(this.#activeTarget()?.resolved || ""); } catch { return staged.releaseId; } })();
+      if (staged.releaseId !== active && staged.releaseId !== linked && fs.existsSync(target)) {
         try {
           const root = fs.realpathSync(target);
           if (root === path.join(this.releaseRoot, staged.releaseId)) { this.#unseal(root); fs.rmSync(root, { recursive: true, force: true }); }
@@ -938,6 +987,14 @@ class NativeReleaseExecutor {
     let switched = false;
     let serviceStopped = false;
     const { staged, highWatermarkSequence, burnedReleaseIds } = this.state;
+    const admissions = Number(this.state.admissions?.[attemptId] || 0);
+    let admittedAt = null;
+    // Written durably before the app is stopped: everything needed to finish or undo this activation.
+    const intent = {
+      releaseId: payload.releaseId, releaseVersion: payload.releaseVersion, manifestDigest: verified.manifestDigest,
+      attemptId, reportedAttemptId: attempt.attemptId, retries: attempt.retries || 0, sequence: payload.sequence ?? null,
+      expiresAt: payload.expiresAt, previousReleaseId: previousBuildId, previousReleaseVersion: this.state.activeRelease?.releaseVersion ?? null,
+    };
     // The Platform's activation lease (a short window from the poll that carried the approval) only guards the
     // decision to START: once the app is stopped, aborting only costs another restart cycle, and a stop can take
     // longer than the lease (it took 15-70 s on the Pi against a 20 s lease, causing 83 retries on 7 Dec 2026).
@@ -969,8 +1026,12 @@ class NativeReleaseExecutor {
       if (!Number.isSafeInteger(availableBytes) || !Number.isSafeInteger(requiredFreeBytes) || availableBytes < requiredFreeBytes) {
         throw Object.assign(new Error("Insufficient free space for a recoverable release activation"), { code: "INSUFFICIENT_UPDATE_SPACE" });
       }
-      checkDeadline(); // full check (including the lease) immediately before the app is stopped
-      this.#saveState({ phase: "maintenance", previousTarget: previous, previousBuildId, candidateBuildId: payload.releaseId, legacyPath: null, storeBackup: null,
+      if (admissions >= this.limits.admissionsPerAttempt) {
+        throw Object.assign(new Error("This attempt has already stopped the Hub as often as it may"), { code: "ACTIVATION_ADMISSIONS_EXHAUSTED" });
+      }
+      checkDeadline(); // full check (including the lease) immediately before the app is stopped: the point of no return
+      admittedAt = this.monotonicNow();
+      this.#saveState({ phase: "maintenance", intent, admissions: { [attemptId]: admissions + 1 }, previousTarget: previous, previousBuildId, candidateBuildId: payload.releaseId, legacyPath: null, storeBackup: null,
         lastAttempt: this.#attempt(attempt, "maintenance") });
       // Mark the stop as begun BEFORE awaiting it: a stop that times out or errors may still complete
       // (systemd keeps stopping the unit), and every failure after this point must restart the app.
@@ -981,6 +1042,12 @@ class NativeReleaseExecutor {
       }
       const storeBackup = this.#backupStore(`${attemptId}-${crypto.randomUUID()}`);
       this.#saveState({ storeBackup, lastAttempt: this.#attempt(attempt, "maintenance") });
+      const checkMaintenanceBound = () => {
+        if (this.monotonicNow() - admittedAt > this.limits.maintenanceBoundMs) {
+          throw Object.assign(new Error("Maintenance took longer than allowed"), { code: "MAINTENANCE_BOUND_EXCEEDED" });
+        }
+      };
+      checkMaintenanceBound();
       checkDeadline({ lease: false });
       // Crossing the irreversible boundary: record intent (and burn the sequence
       // number) durably BEFORE the link moves, so a crash anywhere afterwards is
@@ -988,20 +1055,13 @@ class NativeReleaseExecutor {
       this.#saveState({ phase: "activating", highWatermarkSequence: Math.max(Number(this.state.highWatermarkSequence || 0), Number(payload.sequence || 0)),
         burnedReleaseIds: this.#burnRelease(payload.releaseId), staged: null,
         lastAttempt: this.#attempt(attempt, "activating") });
-      this.#switchTo(releasePath, attemptId, () => checkDeadline({ lease: false }));
+      this.#switchTo(releasePath, attemptId, () => { checkMaintenanceBound(); checkDeadline({ lease: false }); });
       switched = true;
       await this.startService();
       this.#saveState({ phase: "health_check", lastAttempt: this.#attempt(attempt, "health_check") });
       if (!await this.#health(payload.releaseId)) throw Object.assign(new Error("The candidate failed its bounded expected-build health checks"), { code: "CANDIDATE_HEALTH_FAILED" });
       if (!await this.#probation(payload.releaseId, attempt)) throw Object.assign(new Error("The candidate was unstable during probation"), { code: "CANDIDATE_PROBATION_FAILED" });
-      const activeRelease = { releaseId: payload.releaseId, releaseVersion: payload.releaseVersion, manifestDigest: verified.manifestDigest };
-      const replayLedger = [...this.state.usedAttemptIds.filter((entry) => typeof entry === "string" || Date.parse(entry.expiresAt) > this.now()),
-        { attemptId, expiresAt: payload.expiresAt }];
-      this.#saveState({ phase: "active", activeRelease, usedAttemptIds: replayLedger, previousTarget: previous, previousBuildId, manualRecovery: false,
-        retainedRollback: { activeReleaseId: payload.releaseId, rollbackReleaseId: previousBuildId },
-        lastAttempt: this.#attempt(attempt, "active", { result: "activated" }) });
-      this.#retireOldBackups([storeBackup.target].filter(Boolean));
-      this.#pruneReleases();
+      this.#commitActivation(intent, { previousTarget: previous, attempt, result: "activated" });
       return { ok: true, idempotent: false, status: this.status() };
     } catch (error) {
       if (error?.simulatedPowerLoss === true) throw error;
@@ -1022,7 +1082,7 @@ class NativeReleaseExecutor {
         const reason = "awaiting_current_authorization";
         const retries = attempt.retries + 1;
         const deferredAttempt = { ...attempt, retries, attemptId: `${attemptId}-r${retries}` };
-        this.#saveState({ phase: "staged", staged: { ...staged, reason }, highWatermarkSequence, burnedReleaseIds, storeBackup: null,
+        this.#saveState({ phase: "staged", staged: { ...staged, reason }, highWatermarkSequence, burnedReleaseIds, storeBackup: null, intent: null,
           lastAttempt: this.#attempt(deferredAttempt, "staged", { result: `deferred_${reason}` }) });
         this.#retireOldBackups([]);
         return { ok: true, deferred: true, reason, status: this.status() };
@@ -1031,7 +1091,11 @@ class NativeReleaseExecutor {
       const used = [...existing.filter((entry) => (typeof entry === "string" ? entry : entry.attemptId) !== attemptId), { attemptId, expiresAt: payload.expiresAt }];
       const result = recoveryError ? "recovery_failed" : blocked ? "rollback_blocked_store_incompatible" : switched ? "rolled_back" : error.code || "failed";
       const phase = recoveryError ? "failed" : blocked ? "manual_recovery" : switched ? "rolled_back" : "failed";
-      this.#saveState({ phase, usedAttemptIds: used, staged: null,
+      // A blocked rollback leaves the candidate running on its Store: record what actually runs and keep
+      // the predecessor as its rollback target.
+      const runningCandidate = blocked ? { activeRelease: { releaseId: intent.releaseId, releaseVersion: intent.releaseVersion, manifestDigest: intent.manifestDigest },
+        retainedRollback: { activeReleaseId: intent.releaseId, rollbackReleaseId: intent.previousReleaseId } } : {};
+      this.#saveState({ phase, usedAttemptIds: used, staged: null, ...(recoveryError ? {} : { intent: null }), ...runningCandidate,
         lastAttempt: { attemptId: attempt.attemptId, baseAttemptId: attemptId, retries: attempt.retries || 0, releaseId: payload.releaseId, phase: EXTERNAL_PHASE[phase], detail: phase, result, updatedAt: new Date(this.now()).toISOString() } });
       // Reconcile before cleaning: only after a confirmed return to the predecessor is the failed,
       // burned candidate (never reusable) removed. Nothing else is pruned after a failure.
@@ -1040,55 +1104,144 @@ class NativeReleaseExecutor {
     }
   }
 
-  // ---- restart / power-loss recovery ---------------------------------------
+  // ---- commit: the ONE success path, used by normal and recovered activation ----
 
+  #usedWith(attemptId, expiresAt) {
+    const live = this.state.usedAttemptIds.filter((entry) => typeof entry === "string" || Date.parse(entry.expiresAt) > this.now());
+    return [...live.filter((entry) => (typeof entry === "string" ? entry : entry.attemptId) !== attemptId), { attemptId, expiresAt }];
+  }
+
+  #commitActivation(intent, { previousTarget, attempt, result }) {
+    const storeBackup = this.state.storeBackup;
+    this.#saveState({
+      phase: "active",
+      activeRelease: { releaseId: intent.releaseId, releaseVersion: intent.releaseVersion, manifestDigest: intent.manifestDigest },
+      usedAttemptIds: this.#usedWith(intent.attemptId, intent.expiresAt),
+      previousTarget, previousBuildId: intent.previousReleaseId, candidateBuildId: intent.releaseId, manualRecovery: false, intent: null, admissions: {},
+      retainedRollback: { activeReleaseId: intent.releaseId, rollbackReleaseId: intent.previousReleaseId },
+      lastAttempt: this.#attempt(attempt, "active", { result }),
+    });
+    this.#retireOldBackups([storeBackup?.target].filter(Boolean));
+    this.#pruneReleases();
+  }
+
+  // ---- restart / power-loss recovery ---------------------------------------
+  //
+  // Which record is authoritative at each crash boundary:
+  //   maintenance saved (link not moved)   the link: the predecessor runs. Staged release is kept.
+  //   activating saved, link moved or not  the link says WHAT runs; the durable intent says WHO it is.
+  //   health_check / probation             same; the candidate is judged on fresh evidence.
+  //   rolling_back                         the link; the rollback is finished.
+  //   active saved                         the state file.
+
+  needsRecovery() {
+    const phase = this.state.phase;
+    return ["downloading", "verifying", "maintenance", "activating", "health_check", "probation", "rolling_back"].includes(phase)
+      || (phase === "staged" && !this.state.staged);
+  }
+
+  /** Recovery changes nothing unless it holds the shared install lock; while another installer does, it is pending. */
   async recoverInterruptedAttempt() {
+    if (this.busy) return { ok: true, recovered: false, pending: true };
+    if (!this.needsRecovery()) { this.recoveryPending = false; return { ok: true, recovered: false }; }
+    let releaseLock;
+    try { releaseLock = this.#acquireLock(); }
+    catch (error) {
+      if (error.code !== "INSTALLER_CONFLICT") throw error;
+      this.recoveryPending = true;
+      return { ok: true, recovered: false, pending: true, code: error.code };
+    }
+    this.busy = true;
+    try {
+      const result = await this.#recover();
+      this.recoveryPending = false;
+      return result;
+    } finally { this.busy = false; releaseLock(); }
+  }
+
+  #interrupted(phase, result, extra = {}) {
+    this.#saveState({ phase, ...extra, lastAttempt: { ...this.state.lastAttempt, phase: EXTERNAL_PHASE[phase] || phase, detail: phase, result, updatedAt: new Date(this.now()).toISOString() } });
+  }
+
+  /** State written by an updater that did not record an intent: rebuild what it did record. */
+  #recoveryIntent() {
+    if (this.state.intent) return this.state.intent;
+    const last = this.state.lastAttempt || {};
+    const releaseId = this.state.candidateBuildId || last.releaseId || null;
+    return {
+      releaseId, releaseVersion: releaseId ? this.#versionOf(path.join(this.releaseRoot, releaseId)) : null, manifestDigest: null,
+      attemptId: last.baseAttemptId || last.attemptId || crypto.randomUUID(), reportedAttemptId: last.attemptId || null, retries: last.retries || 0,
+      sequence: null, expiresAt: new Date(this.now() + 72 * 60 * 60 * 1000).toISOString(),
+      previousReleaseId: this.state.previousBuildId || null, previousReleaseVersion: null,
+    };
+  }
+
+  async #recover() {
     const phase = this.state.phase;
     if (["downloading", "verifying"].includes(phase)) {
-      for (const name of fs.existsSync(this.releaseRoot) ? fs.readdirSync(this.releaseRoot) : []) {
-        if (name.startsWith(".stage-")) fs.rmSync(path.join(this.releaseRoot, name), { recursive: true, force: true });
-      }
-      this.#saveState({ phase: "failed", lastAttempt: { ...this.state.lastAttempt, phase: "failed", result: "interrupted_before_activation", updatedAt: new Date(this.now()).toISOString() } });
+      const plan = planRetention({ releaseRoot: this.releaseRoot, keepAllReleases: true });
+      applyRetention({ remove: plan.remove.filter((entry) => entry.kind === "stage") });
+      this.#interrupted("failed", "interrupted_before_activation");
       return { ok: true, recovered: true };
     }
     if (phase === "staged") {
-      if (this.state.staged) return { ok: true, recovered: false }; // deferred, verified release stays staged
-      this.#saveState({ phase: "failed", lastAttempt: { ...this.state.lastAttempt, phase: "failed", result: "interrupted_before_activation", updatedAt: new Date(this.now()).toISOString() } });
+      this.#interrupted("failed", "interrupted_before_activation");
       return { ok: true, recovered: true };
     }
-    if (!["maintenance", "activating", "health_check", "probation", "rolling_back"].includes(phase)) return { ok: true, recovered: false };
+    const intent = this.#recoveryIntent();
     const previous = this.state.previousTarget;
-    const attemptId = this.state.lastAttempt?.attemptId || crypto.randomUUID();
-    const previousBuildId = this.state.previousBuildId;
-    const candidateBuildId = this.state.candidateBuildId;
-    const attempt = { attemptId, releaseId: this.state.lastAttempt?.releaseId || candidateBuildId || null };
-    const lock = (() => { try { return this.#acquireLock(); } catch { return null; } })();
+    const attempt = { attemptId: intent.reportedAttemptId || intent.attemptId, baseAttemptId: intent.attemptId, retries: intent.retries, releaseId: intent.releaseId };
+    const manual = (result, extra = {}) => {
+      this.#interrupted("manual_recovery", result, { manualRecovery: true, ...extra });
+      return { ok: true, recovered: false, manualRecovery: true };
+    };
+    const consumed = () => ({ usedAttemptIds: this.#usedWith(intent.attemptId, intent.expiresAt), staged: null, intent: null });
     try {
       const target = this.#activeTarget();
-      const onCandidate = target && candidateBuildId && path.basename(target.resolved) === candidateBuildId;
-      if (phase === "maintenance" || (!onCandidate && phase !== "rolling_back")) {
+      if (!target || target.kind !== "symlink") return manual("manual_recovery_required");
+      const runningId = path.basename(target.resolved);
+      if (intent.previousReleaseId && runningId === intent.previousReleaseId) {
         // The link never moved (or was already moved back): bring the predecessor up on the untouched Store.
         await this.startService();
-        if (previousBuildId && !await this.#health(previousBuildId)) throw new Error("The previous OS release failed its recovery health gate");
-        this.#saveState({ phase: phase === "maintenance" ? "failed" : "rolled_back", lastAttempt: { ...this.state.lastAttempt, phase: phase === "maintenance" ? "failed" : "rolled_back", result: "interrupted_attempt_restored", updatedAt: new Date(this.now()).toISOString() } });
+        if (!await this.#health(intent.previousReleaseId)) return manual("manual_recovery_required");
+        if (phase === "maintenance") this.#interrupted("failed", "interrupted_attempt_restored", { intent: null });
+        else {
+          this.#interrupted("rolled_back", "interrupted_attempt_restored", consumed());
+          this.#removeFailedCandidate(intent.releaseId);
+        }
         return { ok: true, recovered: true };
       }
-      if (phase !== "rolling_back" && onCandidate) {
-        // Crash after the switch but before success was recorded: judge the candidate on evidence.
-        await this.startService();
-        if (await this.#health(candidateBuildId) && await this.#probation(candidateBuildId, attempt)) {
-          const activeRelease = { releaseId: candidateBuildId, releaseVersion: this.#versionOf(target.resolved), manifestDigest: this.state.activeRelease?.manifestDigest ?? null };
-          this.#saveState({ phase: "active", activeRelease, manualRecovery: false, lastAttempt: { ...this.state.lastAttempt, phase: "active", result: "activated_after_interruption", updatedAt: new Date(this.now()).toISOString() } });
-          return { ok: true, recovered: true };
+      if (intent.releaseId && runningId === intent.releaseId) {
+        if (phase !== "rolling_back") {
+          // Crash after the switch but before success was recorded: judge the candidate on evidence.
+          await this.startService();
+          if (await this.#health(intent.releaseId) && await this.#probation(intent.releaseId, attempt)) {
+            this.#commitActivation(intent, { previousTarget: previous, attempt, result: "activated_after_interruption" });
+            return { ok: true, recovered: true };
+          }
         }
+        if (!previous || !intent.previousReleaseId || !this.#isReleaseDir(intent.previousReleaseId)) return manual("manual_recovery_required");
+        const result = await this.#rollbackApplication(previous, intent.attemptId, intent.previousReleaseId, attempt);
+        if (result.blocked) {
+          return manual("rollback_blocked_store_incompatible", {
+            activeRelease: { releaseId: intent.releaseId, releaseVersion: intent.releaseVersion, manifestDigest: intent.manifestDigest },
+            retainedRollback: { activeReleaseId: intent.releaseId, rollbackReleaseId: intent.previousReleaseId }, ...consumed(),
+          });
+        }
+        this.#interrupted("rolled_back", "interrupted_attempt_restored", consumed());
+        this.#removeFailedCandidate(intent.releaseId);
+        return { ok: true, recovered: true };
       }
-      const result = await this.#rollbackApplication(previous, attemptId, previousBuildId, attempt);
-      this.#saveState({ phase: result.blocked ? "manual_recovery" : "rolled_back", lastAttempt: { ...this.state.lastAttempt, phase: result.blocked ? "failed" : "rolled_back", result: result.blocked ? "rollback_blocked_store_incompatible" : "interrupted_attempt_restored", updatedAt: new Date(this.now()).toISOString() } });
+      // Something else is selected (a manual install after the interruption). Accept it only if it proves healthy.
+      await this.startService();
+      const version = this.#versionOf(target.resolved);
+      if (!version || !await this.#health(runningId)) return manual("manual_recovery_required");
+      this.#interrupted("failed", "superseded_by_manual_install", { activeRelease: { releaseId: runningId, releaseVersion: version, manifestDigest: null }, ...consumed() });
       return { ok: true, recovered: true };
-    } catch {
-      this.#saveState({ phase: "failed", lastAttempt: { ...this.state.lastAttempt, phase: "failed", result: "interrupted_recovery_failed", updatedAt: new Date(this.now()).toISOString() } });
-      return { ok: false, recovered: false };
-    } finally { if (lock) lock(); }
+    } catch (error) {
+      if (error?.simulatedPowerLoss === true) throw error;
+      return manual("interrupted_recovery_failed");
+    }
   }
 
   #versionOf(releaseDir) {

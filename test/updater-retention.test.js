@@ -25,11 +25,11 @@ test("retention keeps the protected releases and removes only identified managed
   fs.symlinkSync(path.join(releases, id(3)), path.join(releases, "previous-20261103T000000Z-3"));
   fs.symlinkSync(path.join(outside, id(9)), path.join(releases, "previous-20261104T000000Z-9")); // points outside: never touched
   fs.mkdirSync(path.join(releases, "previous-20250101T000000Z-7"));                  // legacy tree: never touched
-  fs.mkdirSync(path.join(releases, ".stage-x"));
+  fs.mkdirSync(path.join(releases, `.stage-${id(1)}-Ab12Cd`));
   fs.writeFileSync(path.join(releases, "dinodia.json"), "{}");                       // anything unknown stays
   const plan = planRetention({ releaseRoot: releases, keep: [id(4), id(3)], updaterReleaseRoot: updater, updaterKeep: [id(3)] });
   const removed = applyRetention(plan).sort();
-  assert.deepEqual(removed, [".stage-x", id(1), id(1), id(2), id(2), "previous-20261101T000000Z-1"].sort());
+  assert.deepEqual(removed, [`.stage-${id(1)}-Ab12Cd`, id(1), id(1), id(2), id(2), "previous-20261101T000000Z-1"].sort());
   assert.deepEqual(fs.readdirSync(releases).sort(), [id(3), id(4), id(9), "dinodia.json", "previous-20250101T000000Z-7", "previous-20261103T000000Z-3", "previous-20261104T000000Z-9"].sort());
   assert.deepEqual(fs.readdirSync(updater), [id(3)]);
   assert.ok(fs.existsSync(path.join(outside, id(9))), "a symlink target outside the root is never removed");
@@ -68,11 +68,11 @@ test("keepAllReleases: when the rollback target is unknown no release directory 
     for (const n of [1, 2, 3]) fs.mkdirSync(path.join(releases, id(n)));
     fs.symlinkSync(path.join(releases, id(2)), path.join(releases, "previous-20261201T000000Z-2"));
     fs.symlinkSync(path.join(releases, id(9)), path.join(releases, "previous-20261202T000000Z-9")); // dangling
-    fs.mkdirSync(path.join(releases, ".stage-x"));
+    fs.mkdirSync(path.join(releases, `.stage-${id(1)}-Ab12Cd`));
     for (const n of [1, 3]) fs.mkdirSync(path.join(updater, id(n)));
     const plan = planRetention({ releaseRoot: releases, keep: [id(1)], keepAllReleases: true, updaterReleaseRoot: updater, updaterKeep: [id(3)] });
     const removed = plan.remove.map((e) => `${e.kind}:${e.name}`).sort();
-    assert.deepEqual(removed, ["previous-link:previous-20261202T000000Z-9", "stage:.stage-x", `updater-release:${id(1)}`].sort());
+    assert.deepEqual(removed, ["previous-link:previous-20261202T000000Z-9", `stage:.stage-${id(1)}-Ab12Cd`, `updater-release:${id(1)}`].sort());
     applyRetention(plan);
     for (const n of [1, 2, 3]) assert.ok(fs.existsSync(path.join(releases, id(n))));
     assert.ok(fs.existsSync(path.join(releases, "previous-20261201T000000Z-2")));

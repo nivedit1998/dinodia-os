@@ -409,6 +409,15 @@ function getDinodiaGroupId() {
   throw new Error("The Dinodia service group is unavailable");
 }
 
+function scheduleRecoveryRetry(executor, delayMs = 15_000) {
+  const timer = setTimeout(async () => {
+    let result = null;
+    try { result = await executor.recoverInterruptedAttempt(); } catch {}
+    if (!result || result.pending) scheduleRecoveryRetry(executor, delayMs);
+  }, delayMs);
+  return timer;
+}
+
 async function main() {
   if (process.getuid?.() !== 0) throw new Error("updater must run as root");
   const updaterReleaseId = runningUpdaterRelease();
@@ -456,8 +465,10 @@ async function main() {
       finally { clearTimeout(timeout); }
     },
   });
+  // While a manual installer holds the lock, recovery changes nothing: serve status and retry.
   const recovered = await executor.recoverInterruptedAttempt();
   if (!recovered.ok) throw new Error("interrupted updater attempt could not be safely restored");
+  if (recovered.pending) scheduleRecoveryRetry(executor);
   fs.mkdirSync(path.dirname(SOCKET_PATH), { recursive: true, mode: 0o755 });
   try {
     const stat = fs.lstatSync(SOCKET_PATH);
@@ -487,4 +498,4 @@ async function main() {
 
 if (require.main === module) main().catch(() => { process.stderr.write("Dinodia updater service failed closed\n"); process.exitCode = 1; });
 
-module.exports = { runningUpdaterRelease, loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, checkPredecessorLoadsStore, hostScopeDigest, HOST_SCOPE_PATHS, requestMatches, createUpdaterControlServer, disabledPolicy, MAX_REQUEST_BYTES };
+module.exports = { scheduleRecoveryRetry, runningUpdaterRelease, loadRootPolicy, packageSourceFingerprint, preflightCandidate, preflightStoreCopy, checkPredecessorLoadsStore, hostScopeDigest, HOST_SCOPE_PATHS, requestMatches, createUpdaterControlServer, disabledPolicy, MAX_REQUEST_BYTES };
