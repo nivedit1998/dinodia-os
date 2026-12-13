@@ -411,6 +411,34 @@ test("an offer outside its signed window is staged and verified but not activate
   assert.equal(f.activeBuild(), id);
 });
 
+test("an expired staged offer is replaced by a fresh higher-sequence attempt: stale candidate removed, running release, rollback and Store kept (Din Home 1, 14 Dec 2026)", async (t) => {
+  const clock = { now: fixedNow };
+  const f = fixture(t, { clock });
+  const running = releaseId(2); const stale = releaseId(3); const fresh = releaseId(4);
+  assert.equal((await f.executor.execute(f.envelope(running, "4.1.0", "attempt-00000001", f.artifactFor(running), { sequence: 4 }))).ok, true);
+  const window = { timeZone: "UTC", startMinute: 13 * 60, endMinute: 15 * 60 };
+  const old = f.envelope(stale, "4.2.0", "attempt-00000002", f.artifactFor(stale), { sequence: 5, activation: { notBefore: "2026-10-04T10:00:00Z", jitterSeconds: 0, window } });
+  assert.equal((await f.executor.execute(old)).reason, "outside_window");
+  assert.equal(fs.existsSync(path.join(f.releaseRoot, stale)), true);
+  // The offer expires unused and the Hub reboots: the stale candidate is still on disk and still recorded.
+  clock.now = Date.parse("2026-10-06T12:00:00Z");
+  const reboot = f.build();
+  await reboot.recoverInterruptedAttempt();
+  const before = f.readStore();
+  const next = f.envelope(fresh, "4.3.0", "attempt-00000003", f.artifactFor(fresh), { sequence: 6, releasedAt: "2026-10-06T11:00:00Z", expiresAt: "2026-10-07T11:00:00Z", minimumPredecessorVersion: "4.1.0", maximumPredecessorVersion: "4.1.0", activation: { notBefore: "2026-10-06T11:00:00Z", jitterSeconds: 0, window } });
+  const staged = await reboot.execute(next);
+  assert.deepEqual([staged.ok, staged.reason], [true, "outside_window"], JSON.stringify(staged));
+  assert.equal(fs.existsSync(path.join(f.releaseRoot, stale)), false, "the expired candidate is reconciled by the new staging");
+  assert.equal(f.activeBuild(), running);
+  assert.equal(fs.existsSync(path.join(f.releaseRoot, f.oldId)), true, "the rollback target survives staging");
+  assert.deepEqual(f.readStore(), before, "staging never touches the household Store");
+  clock.now = Date.parse("2026-10-06T13:30:00Z");
+  assert.equal((await reboot.execute(next)).ok, true);
+  assert.equal(f.activeBuild(), fresh);
+  assert.deepEqual(fs.readdirSync(f.releaseRoot).filter((n) => /^native-v2-/.test(n)).sort(), [running, fresh].sort(), "running plus one previous");
+  assert.equal(f.state().highWatermarkSequence, 6);
+});
+
 test("without a live authorization from the current sync, nothing activates", async (t) => {
   const f = fixture(t);
   const strict = new NativeReleaseExecutor({ ...Object.fromEntries(Object.entries(f.executor).filter(() => false)), policy: f.executor.policy, releaseRoot: f.releaseRoot, currentLink: f.currentLink, statePath: f.statePath, envPath: path.join(f.root, "production.env"), dataFile: f.dataFile, now: () => fixedNow, hubSerial: () => HUB, fetchImpl: f.origin.fetch, limits: { healthAttempts: 1, healthDelayMs: 0, probationChecks: 1, probationDelayMs: 0 }, preflight: async (_d, p) => p.releaseId, storePreflight: async () => ({}), healthCheck: async () => ({ ok: true }), sleep: async () => {} });
