@@ -3,7 +3,7 @@
 #
 # Run only inside a throw-away container, with the predecessor updater (the code installed on the Pi
 # today) exported from Git, e.g. from the repo root:
-#   pred="$(mktemp -d)"; git archive 4eb0fd6 src/updater src/automations/constants.js systemd scripts/install-updater-service.sh | tar -x -C "$pred"
+#   pred="$(mktemp -d)"; git archive <installed-updater-commit> src/updater src/automations/constants.js systemd scripts/install-updater-service.sh | tar -x -C "$pred"
 #   docker run --rm --init --platform linux/arm64 -e DINODIA_UPDATER_INSTALLER_TEST=1 \
 #     -v "$PWD:/repo:ro" -v "$pred:/pred:ro" node:20-bookworm bash /repo/test/updater-installer-linux.integration.sh
 #
@@ -83,9 +83,11 @@ sed -i '1a process.exit(7);' "/opt/dinodia-os-releases/$BROKEN/src/updater/servi
 bash "/opt/dinodia-os-releases/$PRED/scripts/install-updater-service.sh" "/opt/dinodia-os-releases/$PRED" "$PRED" >/dev/null
 pid_pred="$(pid_now)"; alive "$pid_pred" || fail "predecessor not running"
 st="$(wait_status)" || fail "predecessor status"
-[[ "$(field "$st" trust)" == unprovisioned && "$(field "$st" release)" == null ]] || fail "predecessor status $st"
+# Updaters since 449e4ba report their release; the oldest predecessor (4eb0fd6) reports none.
+pred_reports="$(field "$st" release)"
+[[ "$(field "$st" trust)" == unprovisioned && ( "$pred_reports" == null || "$pred_reports" == "$PRED" ) ]] || fail "predecessor status $st"
 unit_hash="$(sha256sum "$unit" | awk '{print $1}')"; policy_hash="$(sha256sum "$policy" | awk '{print $1}')"
-pass "predecessor updater (old code) running pid=$pid_pred, no identity, trust unprovisioned"
+pass "predecessor updater (previous code) running pid=$pid_pred, reported release $pred_reports, trust unprovisioned"
 
 # 2. new process cannot start -> restore + restart the previous updater
 if out="$(bash "/opt/dinodia-os-releases/$BROKEN/scripts/install-updater-service.sh" "/opt/dinodia-os-releases/$BROKEN" "$BROKEN" 2>&1)"; then fail "broken updater install succeeded"; fi
@@ -95,7 +97,7 @@ grep -q "previous updater $PRED was restored and restarted" <<<"$out" || fail "n
 [[ ! -e "/usr/lib/dinodia-os-updater/releases/$BROKEN" ]] || fail "failed release copy left behind"
 pid_after2="$(pid_now)"; alive "$pid_after2" && [[ "$pid_after2" -ne "$pid_pred" ]] || fail "previous updater not restarted"
 ! alive "$pid_pred" || fail "old pid still alive"
-st="$(wait_status)" && [[ "$(field "$st" trust)" == unprovisioned && "$(field "$st" release)" == null ]] || fail "restored status $st"
+st="$(wait_status)" && [[ "$(field "$st" trust)" == unprovisioned && "$(field "$st" release)" == "$pred_reports" ]] || fail "restored status $st"
 pass "failed start: previous updater restored and restarted (pid $pid_pred -> $pid_after2), unit+policy unchanged, failed copy removed"
 
 # 3. new process starts but fails verification -> restore + restart the previous updater
@@ -104,7 +106,7 @@ grep -q "failed verification: trust-mismatch unprovisioned" <<<"$out" || fail "n
 grep -q "previous updater $PRED was restored and restarted" <<<"$out" || fail "no restore report: $out"
 [[ "$(readlink -f "$current")" == "/usr/lib/dinodia-os-updater/releases/$PRED" && ! -e "/usr/lib/dinodia-os-updater/releases/$TRUSTFAIL" ]] || fail "not restored"
 pid_after3="$(pid_now)"; alive "$pid_after3" && [[ "$pid_after3" -ne "$pid_after2" ]] || fail "previous updater not restarted after verification failure"
-st="$(wait_status)" && [[ "$(field "$st" release)" == null ]] || fail "restored status $st"
+st="$(wait_status)" && [[ "$(field "$st" release)" == "$pred_reports" ]] || fail "restored status $st"
 pass "failed verification: previous updater restored and restarted (pid $pid_after2 -> $pid_after3)"
 
 # 4. upgrade from the ALREADY RUNNING predecessor
