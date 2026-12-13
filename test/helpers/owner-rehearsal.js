@@ -124,6 +124,8 @@ async function setup() {
   }
 }
 
+// Store sections the running app maintains for itself; everything else is household data.
+const APP_BOOKKEEPING = ["automationRuntime", "heatingDemandController", "updatedAt"];
 const revoked = () => JSON.parse(fs.readFileSync(STORE, "utf8")).security.revokedOperatorJtis["rehearsal-revocation"] !== undefined;
 
 async function wrapper() {
@@ -173,7 +175,8 @@ async function wrapper() {
   unchanged("failed start");
   ok("a new updater that cannot start: the 2.0.9 updater is restored and running, the app never restarted");
 
-  const kept = { store: digest(STORE), policy: digest("/etc/dinodia-os/updater-policy.json"), identity: digest("/etc/dinodia-os/identity/identity.json"), env: digest("/opt/dinodia-os/.env"), releases: fs.readdirSync("/opt/dinodia-os-releases").sort() };
+  const storeBefore = JSON.parse(fs.readFileSync(STORE, "utf8"));
+  const kept = { policy: digest("/etc/dinodia-os/updater-policy.json"), identity: digest("/etc/dinodia-os/identity/identity.json"), env: digest("/opt/dinodia-os/.env"), releases: fs.readdirSync("/opt/dinodia-os-releases").sort() };
   const both = await Promise.all([ownerAsync(), ownerAsync()]);
   const winners = both.filter((r) => r.code === 0);
   assert.equal(winners.length, 1, both.map((r) => `${r.code}: ${r.output}`).join("\n---\n"));
@@ -184,7 +187,15 @@ async function wrapper() {
   assert.equal(activeBuild(), before.app);
   assert.equal(mainPid("dinodia-os.service"), before.pid, "the app did not restart");
   assert.notEqual(mainPid("dinodia-os-updater.service"), before.updaterPid);
-  assert.deepEqual({ store: digest(STORE), policy: digest("/etc/dinodia-os/updater-policy.json"), identity: digest("/etc/dinodia-os/identity/identity.json"), env: digest("/opt/dinodia-os/.env"), releases: fs.readdirSync("/opt/dinodia-os-releases").sort() }, kept);
+  assert.deepEqual({ policy: digest("/etc/dinodia-os/updater-policy.json"), identity: digest("/etc/dinodia-os/identity/identity.json"), env: digest("/opt/dinodia-os/.env"), releases: fs.readdirSync("/opt/dinodia-os-releases").sort() }, kept);
+  // The app keeps running and writing its own Store (it queues an event when the updater's identity
+  // changes), so the file as a whole may differ. Name every section that did, and require the household ones unchanged.
+  const storeAfter = JSON.parse(fs.readFileSync(STORE, "utf8"));
+  const { isDeepStrictEqual } = require("node:util");
+  const changed = [...new Set([...Object.keys(storeBefore), ...Object.keys(storeAfter)])].filter((key) => !isDeepStrictEqual(storeBefore[key], storeAfter[key])).sort();
+  console.log(`  Store sections that changed while the updater was replaced: ${JSON.stringify(changed)}`);
+  assert.deepEqual(changed.filter((key) => !APP_BOOKKEEPING.includes(key)), [], "a household section of the Store changed");
+  assert.ok(revoked(), "the household revocation survived");
   assert.deepEqual(fs.readdirSync("/var/lib/dinodia-os-updater/scratch"), []);
   assert.equal(lockHeld(), false);
   assert.equal((await status()).updater.releaseId, R["212"].releaseId);
