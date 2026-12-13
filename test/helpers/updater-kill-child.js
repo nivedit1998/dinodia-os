@@ -5,7 +5,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
-if (require.main === module) (async () => {
+if (require.main === module && process.argv[2]) (async () => {
   const config = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
   const { NativeReleaseExecutor } = require(path.join(config.updaterDir, "executor.js"));
   const executor = new NativeReleaseExecutor({
