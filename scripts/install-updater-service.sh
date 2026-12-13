@@ -5,7 +5,16 @@ if [[ "$(id -u)" -ne 0 ]]; then echo "Updater service installation requires the 
 source_dir="$(realpath -e "${1:?reviewed release directory required}")"
 build_id="${2:?reviewed build identity required}"
 [[ "$build_id" =~ ^native-v2-[a-f0-9]{24}$ ]] || { echo "Invalid Native V2 updater release identity." >&2; exit 1; }
-[[ "$source_dir" == "/opt/dinodia-os-releases/$build_id" ]] || { echo "Updater source is outside the immutable reviewed release." >&2; exit 1; }
+# The source is the installed release itself (application installer), or a root-only scratch copy of the
+# reviewed artifact that belongs to one run of the owner script and that nothing else can claim or write.
+scratch_root=/var/lib/dinodia-os-updater/scratch
+if [[ "$source_dir" != "/opt/dinodia-os-releases/$build_id" ]]; then
+  [[ "$source_dir" == "$scratch_root"/*/source && "$(stat -c '%u' "$source_dir")" == 0 && "$(stat -c '%u:%a' "$scratch_root")" == "0:700" ]] \
+    && (( (8#$(stat -c '%a' "$source_dir") & 8#022) == 0 )) || { echo "Updater source is outside the immutable reviewed release." >&2; exit 1; }
+  # The build identity is the fingerprint of the source files, the same value the signed manifest names.
+  [[ "$(node -e 'process.stdout.write(require(process.argv[1]).packageSourceFingerprint(process.argv[2]))' "$source_dir/src/updater/service.js" "$source_dir" 2>/dev/null)" == "$build_id" ]] \
+    || { echo "Updater source is not the reviewed build." >&2; exit 1; }
+fi
 [[ -f "$source_dir/src/updater/service.js" && -f "$source_dir/src/updater/executor.js" && -f "$source_dir/src/updater/releaseManifest.js" && -f "$source_dir/src/updater/rolloutPolicy.js" && -f "$source_dir/src/updater/retention.js" && -f "$source_dir/src/updater/installLock.js" && -f "$source_dir/src/automations/constants.js" && -f "$source_dir/systemd/dinodia-os-updater.service" ]] || { echo "The reviewed updater package is incomplete." >&2; exit 1; }
 id dinodia >/dev/null 2>&1 || { echo "The existing Dinodia service account is unavailable." >&2; exit 1; }
 
