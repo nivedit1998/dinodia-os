@@ -1262,3 +1262,88 @@ test("Hive enrolled after a release was staged without its runtime: the release 
   await runtime(f.build({ authorizeOffline: false })).execute(offer, { authorization: "stage" });
   assert.deepEqual(required, [false, true]);
 });
+
+// 15.ag finding 6: exactly when a started installation can still be called off.
+async function staged(t, { overrides = {}, onPersist: persisted } = {}) {
+  const clock = { now: fixedNow, monotonic: 1_000 };
+  const hook = { run: null };
+  const f = fixture(t, { clock, onPersist: (phase) => hook.run?.(phase) });
+  const strict = f.build({ authorizeOffline: false });
+  const offer = f.envelope(B, "4.1.0", "attempt-00000001", f.artifactFor(B), { sequence: 1, ...overrides });
+  assert.equal((await strict.execute(offer, { authorization: clock.monotonic + 20_000 })).deferred, true);
+  return { f, clock, hook, strict, offer, deliver: () => strict.execute(offer, { authorization: clock.monotonic + 20_000 }) };
+}
+const untouched = (f) => { assert.equal(f.activeBuild(), A); assert.equal(f.calls.stop, 0); assert.deepEqual(f.state().admissions || {}, {}); };
+
+test("admission: a lease that runs out just before the stop costs nothing; one that runs out just after does not call it off", async (t) => {
+  const before = await staged(t);
+  let ticks = 0;
+  before.strict.monotonicNow = () => 1_000 + ticks++; // accepted at 1000, expired by the time of the stop
+  const refused = await before.strict.execute(before.offer, { authorization: 1_001 });
+  assert.notEqual(refused.status?.lastAttempt?.phase, "activating");
+  untouched(before.f);
+
+  const after = await staged(t);
+  after.hook.run = (phase) => { if (phase === "maintenance") after.clock.monotonic += 21_000; };
+  assert.equal((await after.deliver()).ok, true);
+  assert.equal(after.f.activeBuild(), B);
+  assert.equal(after.f.calls.stop, 1);
+});
+
+test("signed expiry passing during the stop, and a Store backup that outlives the maintenance bound, switch nothing", async (t) => {
+  const expiry = await staged(t);
+  expiry.hook.run = (phase) => { if (phase === "maintenance") expiry.clock.now = Date.parse("2026-10-05T11:00:01Z"); };
+  const expired = await expiry.deliver();
+  assert.equal(expiry.f.activeBuild(), A, JSON.stringify(expired));
+  assert.equal(expiry.f.calls.stop, 1);
+  assert.equal(expiry.f.calls.start, 1, "the running app is started again");
+  assert.equal(expiry.f.state().intent, null);
+
+  const slow = await staged(t);
+  let maintenance = 0; // the second "maintenance" write is the one made after the backup
+  slow.hook.run = (phase) => { if (phase === "maintenance" && ++maintenance === 2) slow.clock.monotonic += 11 * 60_000; };
+  const overrun = await slow.deliver();
+  assert.equal(overrun.code, "MAINTENANCE_BOUND_EXCEEDED", JSON.stringify(overrun));
+  assert.equal(slow.f.activeBuild(), A);
+  assert.equal(slow.f.calls.start, 1);
+});
+
+test("the install window closing as the link is about to move: nothing is switched and the running app returns", async (t) => {
+  const window = { timeZone: "UTC", startMinute: 11 * 60, endMinute: 12 * 60 + 1 };
+  const run = await staged(t, { overrides: { activation: { notBefore: "2026-10-04T10:00:00Z", jitterSeconds: 0, window } } });
+  run.hook.run = (phase) => { if (phase === "activating") run.clock.now = fixedNow + 5 * 60_000; };
+  const result = await run.deliver();
+  assert.equal(run.f.activeBuild(), A, JSON.stringify(result));
+  assert.equal(run.f.calls.start, 1);
+  assert.equal(run.f.state().intent, null);
+  assert.equal(result.reason, "awaiting_current_authorization");
+  assert.equal(run.f.state().highWatermarkSequence || 0, 0, "nothing was switched, so the same signed release can still install in a later window");
+  assert.equal(run.f.state().admissions["attempt-00000001"], 1, "but the stop counts against the three allowed");
+  run.hook.run = null;
+  run.clock.now = fixedNow;
+  assert.equal((await run.deliver()).ok, true);
+  assert.equal(run.f.activeBuild(), B);
+});
+
+test("the same offer delivered again while it installs, or after a lost reply, never stops the app twice", async (t) => {
+  const run = await staged(t);
+  let release; const gate = new Promise((resolve) => { release = resolve; });
+  let stops = 0;
+  run.strict.stopService = async () => { stops += 1; await gate; };
+  const first = run.deliver();
+  while (!stops) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal((await run.deliver()).code, "UPDATE_ALREADY_RUNNING");
+  release();
+  assert.equal((await first).ok, true);
+  assert.equal((await run.deliver()).idempotent, true, "a reply that never arrived is answered the same way");
+  assert.equal(stops, 1);
+});
+
+test("a restarted updater holds the staged release until a fresh approval arrives", async (t) => {
+  const run = await staged(t);
+  const restarted = run.f.build({ authorizeOffline: false });
+  await restarted.recoverInterruptedAttempt();
+  assert.equal((await restarted.execute(run.offer)).deferred, true);
+  assert.equal((await restarted.execute(run.offer, { authorization: run.clock.monotonic })).deferred, true, "an approval that has just run out is none");
+  untouched(run.f);
+});
