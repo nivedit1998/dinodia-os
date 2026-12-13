@@ -10,7 +10,7 @@ const path = require("node:path");
 const { execFileSync, spawnSync, spawn } = require("node:child_process");
 
 const [mode, from, hive] = process.argv.slice(2);
-const index = JSON.parse(fs.readFileSync("/srv/work/index.json", "utf8"));
+const index = mode ? JSON.parse(fs.readFileSync("/srv/work/index.json", "utf8")) : { releases: {} };
 const R = index.releases;
 const UPDATER = "/usr/lib/dinodia-os-updater";
 const PACKET = "/home/dinodia/dinodia-updater-212";
@@ -240,7 +240,8 @@ async function compat() {
   assert.ok(revoked(), "the household revocation survived");
 }
 
-setup().then(mode === "wrapper" ? wrapper : compat).then(() => console.log("REHEARSAL PASSED"), (error) => {
+// `node --test` also loads files under test/: do nothing unless the rehearsal script asked for a mode.
+if (mode) setup().then(mode === "wrapper" ? wrapper : compat).then(() => console.log("REHEARSAL PASSED"), (error) => {
   console.error(`REHEARSAL FAILED: ${error.message}\n${String(error.stderr || "").slice(-1500)}`);
   console.error(spawnSync("journalctl", ["-u", "dinodia-os-updater.service", "-n", "40", "--no-pager"], { encoding: "utf8" }).stdout);
   process.exit(1);

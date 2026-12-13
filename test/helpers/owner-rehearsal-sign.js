@@ -8,7 +8,7 @@ const { main } = require("../../scripts/ota-release");
 
 const [work, ...dirs] = process.argv.slice(2);
 const HUB = "PI-E2E-1";
-(async () => {
+if (work) (async () => {
   const keys = await main(["keygen-test", "--out", path.join(work, "keys"), "--execute"]);
   const publicPem = fs.existsSync(keys.publicKey) ? fs.readFileSync(keys.publicKey, "utf8") : keys.publicKey;
   const index = { hub: HUB, keyId: keys.keyId, publicPem, trustSha: crypto.createHash("sha256").update(crypto.createPublicKey(publicPem).export({ type: "spki", format: "der" })).digest("hex"), releases: {} };
