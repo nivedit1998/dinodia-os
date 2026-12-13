@@ -241,6 +241,10 @@ async function waitHealthy(timeoutMs = 60_000) {
     assert.equal(sh("stat", ["-c", "%a", `/opt/dinodia-os-releases/${index.releases.B.releaseId}`]).trim(), "555");
     assert.equal(readState().highWatermarkSequence, 1);
     assert.ok(origin.state.requests.some((r) => r.url.includes(index.releases.B.artifactSha256)), "bytes came from the HTTPS origin");
+    const releaseB = `/opt/dinodia-os-releases/${index.releases.B.releaseId}`;
+    assert.match(sh("runuser", ["-u", "dinodia", "--", `${releaseB}/.venv-hive/bin/python`, "-c", "import sys, apyhiveapi; print(sys.version_info[1])"]), /^13/, "HIVE: real locked wheels were installed offline into the release");
+    assert.equal(sh("stat", ["-c", "%U:%a", `${releaseB}/.venv-hive`]).trim(), "root:555");
+    assert.equal(fs.existsSync(`${releaseB}/hive-wheelhouse`), false);
     return { measured, healthVersion: h.version, lastAttempt: s.lastAttempt };
   });
 
@@ -301,6 +305,13 @@ async function waitHealthy(timeoutMs = 60_000) {
     assert.ok(["active", "rolled_back"].includes(s.phase), JSON.stringify(s));
     await waitHealthy();
     assert.ok("e2e-revoked-by-candidate" in readStore().security.revokedOperatorJtis, "revocation survives updater power-loss recovery");
+    if (s.phase === "active") {
+      const state = readState();
+      assert.equal(state.activeRelease.releaseId, index.releases.D.releaseId, "recovery records the release that runs");
+      assert.match(state.activeRelease.manifestDigest, /^[a-f0-9]{64}$/);
+      assert.equal(state.retainedRollback.activeReleaseId, index.releases.D.releaseId);
+      assert.equal(state.intent, null);
+    }
     return { settledAs: s.phase, result: s.lastAttempt?.result, activeBuild: activeBuild() === index.releases.D.releaseId ? "D" : "B" };
   });
 
@@ -330,6 +341,37 @@ async function waitHealthy(timeoutMs = 60_000) {
     origin.state.redirect = false;
     assert.equal(s.phase, "failed"); assert.equal(s.lastAttempt.result, "ARTIFACT_FETCH_FAILED");
     assert.equal(fs.readlinkSync("/opt/dinodia-os"), link); assert.equal(appPid(), pid);
+  });
+
+  const setHive = async (hive) => {
+    sh("systemctl", ["stop", "dinodia-os.service"]);
+    const store = readStore();
+    fs.writeFileSync("/var/lib/dinodia-os/dinodia.json", JSON.stringify({ ...store, integrations: { ...store.integrations, hive: { ...(store.integrations?.hive || {}), ...hive } } }));
+    sh("systemctl", ["start", "dinodia-os.service"]);
+    await waitHealthy();
+  };
+
+  await step("HIVE: a configured Hub that was connected and cannot reconnect on the candidate rolls back to the predecessor and its runtime (no Hive credentials exist)", async () => {
+    await setHive({ configured: true, enabled: true, status: "connected" });
+    const before = activeBuild();
+    await apply(readEnvelope("G"));
+    const s = await settle("G hive readiness", { timeoutMs: 420_000 });
+    assert.equal(s.phase, "rolled_back", JSON.stringify(s));
+    assert.equal(s.lastAttempt.result, "rolled_back");
+    assert.equal(activeBuild(), before);
+    assert.ok(fs.existsSync(`/opt/dinodia-os-releases/${before}/.venv-hive/bin/python`), "the predecessor keeps its own runtime");
+    await waitHealthy();
+  });
+
+  await step("HIVE: a configured Hub awaiting sign-in commits once the new release's runtime is ready", async () => {
+    await setHive({ configured: true, enabled: true, status: "reauth_required" });
+    await apply(readEnvelope("H"));
+    const s = await settle("H hive", { timeoutMs: 420_000 });
+    assert.equal(s.phase, "active", JSON.stringify(s));
+    assert.equal(activeBuild(), index.releases.H.releaseId);
+    const h = await waitHealthy();
+    assert.equal(h.integrations.hive.configured, true);
+    assert.equal(h.integrations.hive.runtimeReady, true);
   });
 
   await step("final state: authenticated-sync prerequisites intact (identity, Store version, health) and bounded resource use", async () => {

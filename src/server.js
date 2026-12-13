@@ -99,10 +99,10 @@ function bearerToken(req) {
 }
 
 /** Fresh evidence for the updater: the adapter process runs, and whether Hive was polled by THIS process. */
-function hiveRuntimeEvidence(status, config, now = Date.now(), uptimeSeconds = process.uptime()) {
+function hiveRuntimeEvidence(status, config, { hasCredential = true, now = Date.now(), uptimeSeconds = process.uptime() } = {}) {
   const polled = Date.parse(status.lastSuccessfulPollAt || "");
   return {
-    runtimeReady: status.runtime?.worker === "running" && Boolean(config.hivePythonPath),
+    runtimeReady: Boolean(config.hivePythonPath) && fs.existsSync(config.hivePythonPath) && (status.runtime?.worker === "running" || !hasCredential),
     polledSinceStart: Number.isFinite(polled) && polled >= now - uptimeSeconds * 1000,
   };
 }
@@ -4853,7 +4853,7 @@ function nativeDeviceView(principal, device) {
         integrations: {
           mqtt: { configured: Boolean(mqtt.status().configured), connected: Boolean(mqtt.status().connected) },
           matter: { configured: Boolean(matter.status().configured), connected: Boolean(matter.status().connected) },
-          hive: { configured: Boolean(hive.status().configured), status: String(hive.status().status || "disabled"), ...hiveRuntimeEvidence(hive.status(), runtimeConfig) },
+          hive: { configured: Boolean(hive.status().configured), status: String(hive.status().status || "disabled"), ...hiveRuntimeEvidence(hive.status(), runtimeConfig, { hasCredential: Boolean(vault?.has(VAULT_KEY)) }) },
           googleNest: { configured: Boolean(googleNest.status().configured), status: String(googleNest.status().status || "disabled") },
         },
       });
@@ -5450,4 +5450,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { createHub, safeEqual, hiveCredentialTransportAllowed: isHiveCredentialTransportAllowed, isPrivateLanRequest, isTrustedOfflineLanTransport, shouldAttemptCloudflareVerification };
+module.exports = { hiveRuntimeEvidence, createHub, safeEqual, hiveCredentialTransportAllowed: isHiveCredentialTransportAllowed, isPrivateLanRequest, isTrustedOfflineLanTransport, shouldAttemptCloudflareVerification };

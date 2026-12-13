@@ -10,6 +10,7 @@ const path = require("node:path");
 const os = require("node:os");
 const { spawnSync } = require("node:child_process");
 const { main } = require("../ota-release");
+const { TARGETS, fetchTarget } = require("../hive-wheelhouse");
 
 const repo = path.resolve(process.argv[2]);
 const out = path.resolve(process.argv[3]);
@@ -23,6 +24,8 @@ const RELEASES = [
   { name: "D", version: "2.3.0", sequence: 3, patch: null },
   { name: "E", version: "2.4.0", sequence: 4, patch: null },
   { name: "F", version: "2.5.0", sequence: 5, patch: null },
+  { name: "G", version: "2.6.0", sequence: 6, patch: null },
+  { name: "H", version: "2.7.0", sequence: 7, patch: null },
 ];
 
 const BAD_SERVER = `"use strict";
@@ -57,6 +60,10 @@ const cleanModules = process.env.OTA_CLEAN_MODULES;
 if (!cleanModules && process.env.OTA_ALLOW_UNVERIFIED !== "1") throw new Error("set OTA_CLEAN_MODULES to the node_modules of a clean `npm ci --omit=dev` checkout (or OTA_ALLOW_UNVERIFIED=1 for non-evidence runs)");
 const modules = fs.realpathSync(cleanModules || path.join(repo, "node_modules"));
 const unverifiedFlag = cleanModules ? [] : ["--allow-unverified-modules"];
+  // Every release carries the real locked Hive wheels for the Hub's OS and Python, as a signed release does.
+  const wheelhouse = fs.mkdtempSync(path.join(os.tmpdir(), "dinodia-ota-e2e-wheels-"));
+  fs.copyFileSync(path.join(repo, "requirements-hive.lock"), path.join(wheelhouse, "requirements-hive.lock"));
+  for (const target of Object.keys(TARGETS)) fetchTarget(wheelhouse, target);
   const index = { hub: HUB, keyId: keys.keyId, publicKey: keys.publicKey, commit, releases: {} };
   let previousVersion = null;
   for (const release of RELEASES) {
@@ -67,6 +74,7 @@ const unverifiedFlag = cleanModules ? [] : ["--allow-unverified-modules"];
     fs.mkdirSync(tree);
     spawnSync("tar", ["-xf", tarball, "-C", tree]);
     fs.symlinkSync(modules, path.join(tree, "node_modules"));
+    fs.cpSync(path.join(wheelhouse, "hive-wheelhouse"), path.join(tree, "hive-wheelhouse"), { recursive: true });
     const pkgPath = path.join(tree, "package.json");
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
     pkg.version = release.version;
