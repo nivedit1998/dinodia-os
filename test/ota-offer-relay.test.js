@@ -63,3 +63,21 @@ test("a refused offer backs off, a busy updater is left alone, and a failing upd
   const sync = relay({ apply: () => { throw new Error("sync throw"); } });
   assert.doesNotThrow(() => sync.service.relayUpdateOffer(offer()));
 });
+
+test("the updater reading is taken only after Platform's stamp arrived, and in-flight work counts as busy", async () => {
+  const { service } = relay();
+  const status = { phase: "idle", phaseDetail: "idle", busy: false, manualRecovery: false, deferred: null, lastAttempt: { result: "recovery_failed" } };
+  let reads = 0;
+  service.getUpdaterStatus = async () => { reads += 1; return status; };
+  service.updateObservationStamp = null;
+  assert.equal(await service.updaterObservation(), null, "no stamp (first poll or an older Platform): nothing is claimed");
+  assert.equal(reads, 0);
+  service.updateObservationStamp = "1700000000000.sig";
+  assert.deepEqual(await service.updaterObservation(), { stamp: "1700000000000.sig", busy: false, phase: "idle", phaseDetail: "idle", manualRecovery: false, deferred: false, resultCode: "RECOVERY_FAILED" });
+  service.updateOfferState.inFlight = true;
+  assert.equal((await service.updaterObservation()).busy, true);
+  service.getUpdaterStatus = async () => ({ phase: "unavailable", trustState: "unavailable", busy: false });
+  assert.equal(await service.updaterObservation(), null, "an unreadable updater proves nothing");
+  service.getUpdaterStatus = async () => { throw new Error("socket closed"); };
+  assert.equal(await service.updaterObservation(), null);
+});

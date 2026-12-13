@@ -108,6 +108,8 @@ class PlatformPairing {
     // response. The Hub only relays it to the root-owned updater, which alone decides.
     this.applyUpdateOffer = typeof applyUpdateOffer === "function" ? applyUpdateOffer : null;
     this.updateOfferState = { key: null, at: 0, rejected: false, inFlight: false };
+    // Platform's signed time from the last poll; returned with an updater reading taken after it arrived.
+    this.updateObservationStamp = null;
     this.getCloudflareStatus = getCloudflareStatus || (() => null);
     this.reconcileTenantDeviceRemoval = reconcileTenantDeviceRemoval;
     this.reconcileAuthorizedPropertyInventory = reconcileAuthorizedPropertyInventory;
@@ -502,6 +504,28 @@ class PlatformPairing {
   }
 
   /**
+   * A reading of the updater taken after Platform's stamp arrived, so Platform can tell that it is newer than
+   * any install approval issued before the stamp. It is never a queued or remembered status. Absent when
+   * there is no stamp (first poll, older Platform) or the updater cannot be read.
+   */
+  async updaterObservation() {
+    const stamp = this.updateObservationStamp;
+    if (!stamp) return null;
+    const status = await Promise.resolve(this.getUpdaterStatus()).catch(() => null);
+    if (!status || typeof status.phaseDetail !== "string" || typeof status.phase !== "string") return null;
+    return {
+      stamp,
+      // An apply request still in the air counts as busy even if the updater has not picked it up yet.
+      busy: status.busy !== false || this.updateOfferState.inFlight === true,
+      phase: status.phase.slice(0, 32),
+      phaseDetail: status.phaseDetail.slice(0, 32),
+      manualRecovery: status.manualRecovery !== false,
+      deferred: Boolean(status.deferred),
+      resultCode: typeof status.lastAttempt?.result === "string" ? status.lastAttempt.result.toUpperCase().replace(/[^A-Z0-9_-]/g, "_").slice(0, 96) : null,
+    };
+  }
+
+  /**
    * Relay a Platform update offer to the isolated updater. This never throws into the
    * heartbeat path, never blocks it (an install can take minutes), tolerates a missing
    * or malformed offer, and de-duplicates by offer and attempt so a repeated offer is
@@ -852,6 +876,8 @@ class PlatformPairing {
       heartbeatIdentity = nativeIdentity;
       if (!nativeIdentity) throw new Error("A factory-enrolled hub identity is required for Platform synchronisation");
       payload.hubRuntime = this.runtimeWithCloudflareStatus(payload.hubRuntime, nativeIdentity.generation);
+      const observation = await this.updaterObservation();
+      if (observation) payload.updateObservation = observation;
       const offerPollStartedAt = Number(process.hrtime.bigint() / 1000000n);
       const result = await this.requestWithHubIdentity("/api/hub-agent/token-state", payload);
       const reportedHubInstallId = result.hubInstallId == null ? "" : String(result.hubInstallId);
@@ -860,6 +886,7 @@ class PlatformPairing {
       if (!["ACTIVE", "INSTALLATION_BOOTSTRAP", "FULL_HOME_CLEANUP", "UNAVAILABLE"].includes(installationSyncMode)) {
         throw Object.assign(new Error("Platform returned an invalid installation sync mode"), { code: "installation_sync_mode_invalid" });
       }
+      this.updateObservationStamp = typeof result.updateObservationStamp === "string" && result.updateObservationStamp.length <= 128 ? result.updateObservationStamp : null;
       if (installationSyncMode === "UNAVAILABLE") {
         throw Object.assign(new Error("Platform has not granted current synchronization authority to this installation"), { code: "hub_sync_authority_changed" });
       }
