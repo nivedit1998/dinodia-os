@@ -2,8 +2,13 @@
 
 // The Hive adapter needs a release-local Python environment (.venv-hive). An OTA release carries the
 // pinned wheels inside its signed artifact; this module builds the environment OFFLINE, at the release's
-// final path, as the service account, before anything is switched. Nothing is copied from a predecessor
-// and nothing is moved afterwards (venv scripts contain absolute paths).
+// final path, before anything is switched. Nothing is copied from a predecessor and nothing is moved
+// afterwards (venv scripts contain absolute paths).
+//
+// The service account NEVER has write access to the environment: it is built, sealed and checked by the
+// updater alone, from wheels held in a root-only directory, and the service account only runs the finished
+// read-only result as a smoke test. (Building as the service account let it change the tree while root was
+// sealing it.) Installing hash-pinned binary wheels runs no code from the wheels.
 //
 // Layout inside a release:  hive-wheelhouse/<target>/manifest.json + short-named wheel files
 // (wheel names exceed the archive format's 100-character limit, so the manifest keeps the real names).
@@ -14,10 +19,10 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 
 /** spawnSync's result shape without blocking the updater: its status socket must keep answering. */
-function runAsync(command, args, { timeout = 60_000, maxBuffer = 1024 * 1024, input, env } = {}) {
+function runAsync(command, args, { timeout = 60_000, maxBuffer = 1024 * 1024, input, env, cwd } = {}) {
   return new Promise((resolve) => {
     let child;
-    try { child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"], detached: true }); }
+    try { child = spawn(command, args, { env, cwd, stdio: ["pipe", "pipe", "pipe"], detached: true }); }
     catch (error) { return resolve({ status: null, stdout: "", stderr: "", error }); }
     let stdout = ""; let failure = null; let done = false;
     const kill = (reason) => { failure = failure || new Error(reason); try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); } };
@@ -84,24 +89,17 @@ function readWheelhouse(releaseDir, target) {
   return { directory, wheels, bytes };
 }
 
-function accountIds(serviceUser, run) {
-  const id = (flag) => run("/usr/bin/id", [flag, serviceUser], { encoding: "utf8", timeout: 5_000, env: { PATH: "/usr/bin:/bin", LANG: "C" } });
-  const uid = id("-u"); const gid = id("-g");
-  if (uid.status !== 0 || gid.status !== 0) fail("HIVE_ACCOUNT_UNAVAILABLE", "The service account is unavailable");
-  return { uid: Number(uid.stdout.trim()), gid: Number(gid.stdout.trim()) };
-}
-
-/** Take a finished environment away from the service account: root-owned and read-only. Links are left alone. */
+/** Make the finished environment root-owned and read-only. Links are never followed. */
 function sealEnvironment(directory, asRoot) {
   const visit = (current) => {
     for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
       const target = path.join(current, entry.name);
       if (entry.isSymbolicLink()) { if (asRoot) fs.lchownSync(target, 0, 0); continue; }
       if (entry.isDirectory()) visit(target);
-      else {
+      else if (entry.isFile()) {
         if (asRoot) fs.chownSync(target, 0, 0);
-        fs.chmodSync(target, fs.statSync(target).mode & 0o111 ? 0o555 : 0o444);
-      }
+        fs.chmodSync(target, fs.lstatSync(target).mode & 0o111 ? 0o555 : 0o444);
+      } else fail("HIVE_RUNTIME_UNSAFE", "The Python environment holds something that is not a file, folder or link");
     }
     if (asRoot) fs.chownSync(current, 0, 0);
     fs.chmodSync(current, 0o555);
@@ -110,60 +108,106 @@ function sealEnvironment(directory, asRoot) {
 }
 
 /**
+ * Final check of the sealed tree: every link stays inside it or is the system interpreter, no file is shared
+ * with anything outside (hard link), nothing is writable or set-id, and (as root) everything is root's.
+ */
+function verifyEnvironment(directory, { interpreter, asRoot }) {
+  const root = fs.realpathSync(directory);
+  const system = fs.realpathSync(interpreter);
+  const unsafe = (message) => fail("HIVE_RUNTIME_UNSAFE", message);
+  const visit = (current) => {
+    const stat = fs.lstatSync(current);
+    if (asRoot && (stat.uid !== 0 || stat.gid !== 0)) unsafe("The Python environment is not owned by root");
+    if (stat.isSymbolicLink()) {
+      let real;
+      try { real = fs.realpathSync(current); } catch { unsafe("The Python environment holds a dangling link"); }
+      if (real !== system && real !== root && !real.startsWith(`${root}${path.sep}`)) unsafe("The Python environment links outside itself");
+      return;
+    }
+    if (stat.mode & 0o6222) unsafe("The Python environment is writable or set-id");
+    if (stat.isDirectory()) { for (const name of fs.readdirSync(current)) visit(path.join(current, name)); return; }
+    if (!stat.isFile() || stat.nlink !== 1) unsafe("The Python environment shares a file with another path");
+  };
+  visit(root);
+}
+
+function removeTree(target) {
+  const open = (current) => {
+    fs.chmodSync(current, 0o700);
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) if (entry.isDirectory()) open(path.join(current, entry.name));
+  };
+  if (fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory()) open(target);
+  fs.rmSync(target, { recursive: true, force: true });
+}
+
+/**
  * Build <releaseDir>/.venv-hive from the packaged wheels and prove the adapter starts. `releaseDir` must
- * be the release's final path. Throws a coded error; the caller discards the release on any failure.
+ * be the release's final path and `scratchRoot` a place only this process can write.
+ *
+ * `required` is whether THIS Hub uses Hive. If it does, any failure throws a coded error and the caller
+ * discards the release. If it does not, a Hub that cannot build the runtime (other Python, no venv module,
+ * no space) still takes the release without it, so a security update is never held back by Hive.
  */
 async function provisionHiveRuntime({
-  releaseDir, scratchRoot, serviceUser = "dinodia", runAsServiceUser = process.getuid?.() === 0, python = "/usr/bin/python3",
+  releaseDir, scratchRoot, required = true, serviceUser = "dinodia", runAsServiceUser = process.getuid?.() === 0, python = "/usr/bin/python3",
   minimumFreeBytes = 128 * 1024 * 1024, freeBytes = (dir) => { const disk = fs.statfsSync(dir); return Number(disk.bavail) * Number(disk.bsize); },
   run = runAsync, probe = spawnSync, timeoutMs = 10 * 60_000,
 }) {
   if (!fs.existsSync(path.join(releaseDir, LOCK_FILE))) return { provisioned: false };
-  const target = detectTarget({ python, run: probe });
-  const wheelhouse = readWheelhouse(releaseDir, target);
-  // Wheels unpack to several times their size; keep a margin for the Store snapshot and logs.
-  if (freeBytes(releaseDir) < wheelhouse.bytes * 6 + minimumFreeBytes) fail("INSUFFICIENT_UPDATE_SPACE", "Not enough space for the Hive runtime");
-  const owner = runAsServiceUser ? accountIds(serviceUser, probe) : null;
-  fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o711 });
-  const scratch = fs.mkdtempSync(path.join(scratchRoot, "hive-runtime-"));
   const venv = path.join(releaseDir, VENV_DIR);
   const releaseMode = fs.statSync(releaseDir).mode & 0o7777;
-  const asService = (command, args, options = {}) => {
-    const settings = { encoding: "utf8", timeout: timeoutMs, maxBuffer: 1024 * 1024, ...options,
-      env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: scratch, TMPDIR: scratch, LANG: "C.UTF-8", PYTHONDONTWRITEBYTECODE: "1" } };
-    return runAsServiceUser ? run("/usr/sbin/runuser", ["-u", serviceUser, "--", command, ...args], settings) : run(command, args, settings);
-  };
-  const ok = (result) => !result?.error && result?.status === 0;
+  const house = path.join(releaseDir, WHEELHOUSE_DIR);
+  // The wheels have served their purpose either way; keep the installed release small.
+  const dropWheelhouse = () => { fs.chmodSync(releaseDir, 0o755); removeTree(house); fs.chmodSync(releaseDir, releaseMode); };
+  let scratch = null;
+  let made = false;
   try {
+    const target = detectTarget({ python, run: probe });
+    const wheelhouse = readWheelhouse(releaseDir, target);
+    // Wheels unpack to several times their size; keep a margin for the Store snapshot and logs.
+    if (freeBytes(releaseDir) < wheelhouse.bytes * 6 + minimumFreeBytes) fail("INSUFFICIENT_UPDATE_SPACE", "Not enough space for the Hive runtime");
+    fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o700 });
+    scratch = fs.mkdtempSync(path.join(scratchRoot, "hive-runtime-"));
+    const build = (command, args) => run(command, args, { encoding: "utf8", timeout: timeoutMs, maxBuffer: 1024 * 1024, cwd: scratch,
+      env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: scratch, TMPDIR: scratch, LANG: "C.UTF-8", PIP_CONFIG_FILE: "/dev/null" } });
+    const asService = (command, args, options = {}) => {
+      const settings = { encoding: "utf8", timeout: timeoutMs, maxBuffer: 1024 * 1024, cwd: "/", ...options,
+        env: { PATH: "/usr/local/bin:/usr/bin:/bin", HOME: "/nonexistent", LANG: "C.UTF-8", PYTHONDONTWRITEBYTECODE: "1" } };
+      return runAsServiceUser ? run("/usr/sbin/runuser", ["-u", serviceUser, "--", command, ...args], settings) : run(command, args, settings);
+    };
+    const ok = (result) => !result?.error && result?.status === 0;
     const wheels = path.join(scratch, "wheels");
-    fs.mkdirSync(wheels, { mode: 0o755 });
-    for (const wheel of wheelhouse.wheels) { fs.copyFileSync(wheel.source, path.join(wheels, wheel.name)); fs.chmodSync(path.join(wheels, wheel.name), 0o444); }
-    if (owner) { fs.chownSync(scratch, owner.uid, owner.gid); fs.chmodSync(scratch, 0o700); }
+    fs.mkdirSync(wheels, { mode: 0o700 });
+    for (const wheel of wheelhouse.wheels) {
+      const copy = path.join(wheels, wheel.name);
+      fs.copyFileSync(wheel.source, copy, fs.constants.COPYFILE_EXCL);
+      if (sha256(fs.readFileSync(copy)) !== wheel.sha256) fail("HIVE_WHEELHOUSE_INVALID", "A packaged wheel changed while it was copied");
+    }
     fs.chmodSync(releaseDir, 0o755);
-    fs.mkdirSync(venv, { mode: 0o755 });
-    if (owner) fs.chownSync(venv, owner.uid, owner.gid);
-    fs.chmodSync(releaseDir, releaseMode);
-    if (!ok(await asService(python, ["-m", "venv", venv]))) fail("HIVE_RUNTIME_PROVISION_FAILED", "The Python environment could not be created");
+    try { fs.mkdirSync(venv, { mode: 0o755 }); made = true; } finally { fs.chmodSync(releaseDir, releaseMode); }
+    if (!ok(await build(python, ["-I", "-m", "venv", venv]))) fail("HIVE_RUNTIME_PROVISION_FAILED", "The Python environment could not be created");
     const interpreter = path.join(venv, "bin", "python");
-    if (!ok(await asService(interpreter, ["-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-index", "--find-links", wheels,
+    if (!ok(await build(interpreter, ["-I", "-m", "pip", "--isolated", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-index", "--find-links", wheels,
       "--only-binary=:all:", "--require-hashes", "-r", path.join(releaseDir, LOCK_FILE)]))) fail("HIVE_RUNTIME_PROVISION_FAILED", "The pinned Hive packages could not be installed");
+    sealEnvironment(venv, runAsServiceUser);
+    verifyEnvironment(venv, { interpreter: python, asRoot: runAsServiceUser });
     if (!ok(await asService(interpreter, ["-c", "from apyhiveapi import Hive"]))) fail("HIVE_RUNTIME_SMOKE_FAILED", "The Hive library does not import");
     const worker = path.join(releaseDir, "src", "integrations", "hive", "python", "hive_worker.py");
     const smoke = await asService(interpreter, [worker], { input: `${JSON.stringify({ protocolVersion: 1, id: "smoke", operation: "initialize", payload: {} })}\n`, timeout: 30_000 });
     let answered = false;
     try { const reply = JSON.parse(String(smoke.stdout || "").split("\n")[0]); answered = reply.id === "smoke" && reply.ok === true; } catch {}
     if (!ok(smoke) || !answered) fail("HIVE_RUNTIME_SMOKE_FAILED", "The Hive adapter did not answer");
-    sealEnvironment(venv, Boolean(owner));
-    // The wheels have served their purpose; keep the installed release small.
-    fs.chmodSync(releaseDir, 0o755);
-    const house = path.join(releaseDir, WHEELHOUSE_DIR);
-    const unseal = (current) => { fs.chmodSync(current, 0o700); for (const entry of fs.readdirSync(current, { withFileTypes: true })) if (entry.isDirectory()) unseal(path.join(current, entry.name)); };
-    unseal(house);
-    fs.rmSync(house, { recursive: true, force: true });
+    dropWheelhouse();
     return { provisioned: true, target };
+  } catch (error) {
+    if (required || error?.simulatedPowerLoss === true) throw error;
+    fs.chmodSync(releaseDir, 0o755);
+    if (made) removeTree(venv);
+    dropWheelhouse();
+    return { provisioned: false, reason: String(error?.code || "HIVE_RUNTIME_PROVISION_FAILED") };
   } finally {
     try { fs.chmodSync(releaseDir, releaseMode); } catch {}
-    fs.rmSync(scratch, { recursive: true, force: true });
+    if (scratch) fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 
@@ -175,4 +219,4 @@ function hiveStateFromStore(dataFile) {
   } catch { return { configured: false, connectedBefore: false }; }
 }
 
-module.exports = { provisionHiveRuntime, readWheelhouse, detectTarget, lockHashes, hiveStateFromStore, sealEnvironment, WHEELHOUSE_DIR, LOCK_FILE, VENV_DIR };
+module.exports = { provisionHiveRuntime, readWheelhouse, detectTarget, lockHashes, hiveStateFromStore, sealEnvironment, verifyEnvironment, WHEELHOUSE_DIR, LOCK_FILE, VENV_DIR };

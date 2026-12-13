@@ -21,7 +21,7 @@ cp -R "$repo_root/src" "$repo_root/hive-wheelhouse" "$repo_root/requirements-hiv
 cp "$repo_root/systemd/dinodia-os-updater.service" "$work/unit.service"
 cat >"$work/probe.js" <<'PROBE'
 const { provisionHiveRuntime } = require("/opt/dinodia-os-releases/native-v2-probe/src/updater/hiveRuntime.js");
-provisionHiveRuntime({ releaseDir: "/opt/dinodia-os-releases/native-v2-probe", scratchRoot: "/var/lib/dinodia-os/.updater-preflight" })
+provisionHiveRuntime({ releaseDir: "/opt/dinodia-os-releases/native-v2-probe", scratchRoot: "/var/lib/dinodia-os-updater/scratch" })
   .then((result) => console.log("PROBE " + JSON.stringify({ ok: true, ...result })))
   .catch((error) => { console.log("PROBE " + JSON.stringify({ ok: false, code: error.code, message: error.message })); process.exitCode = 1; });
 PROBE
@@ -34,7 +34,8 @@ set -Eeuo pipefail
 systemctl --version | head -1
 python3 --version
 useradd --system --user-group --no-create-home --shell /usr/sbin/nologin dinodia
-mkdir -p /opt/dinodia-os /opt/dinodia-os-releases /var/lib/dinodia-os /usr/lib/dinodia-os-updater
+mkdir -p /opt/dinodia-os /opt/dinodia-os-releases /var/lib/dinodia-os /usr/lib/dinodia-os-updater /var/lib/dinodia-os-updater
+chmod 0700 /var/lib/dinodia-os-updater
 chown dinodia:dinodia /var/lib/dinodia-os && chmod 0750 /var/lib/dinodia-os
 chmod 0755 /opt/dinodia-os-releases
 cp -R /srv/probe/release /opt/dinodia-os-releases/native-v2-probe
@@ -49,6 +50,10 @@ venv=/opt/dinodia-os-releases/native-v2-probe/.venv-hive
 runuser -u dinodia -- "$venv/bin/python" -c "from apyhiveapi import Hive; print(\"service user imports the library\")"
 if runuser -u dinodia -- touch "$venv/x" 2>/dev/null; then echo "FAIL: service user can write to the venv"; exit 1; fi
 test ! -e /opt/dinodia-os-releases/native-v2-probe/hive-wheelhouse
+test -z "$(find "$venv" ! -user root -print -quit)" || { echo "FAIL: the venv holds entries not owned by root"; exit 1; }
+test -z "$(find "$venv" ! -type l -perm /6222 -print -quit)" || { echo "FAIL: the venv holds writable or set-id entries"; exit 1; }
+test -z "$(find "$venv" -type f -links +1 -print -quit)" || { echo "FAIL: the venv shares files"; exit 1; }
+test -z "$(ls -A /var/lib/dinodia-os-updater/scratch)" || { echo "FAIL: build scratch was left behind"; exit 1; }
 stat -c "venv %U %a" "$venv"
 echo "HIVE SYSTEMD SANDBOX CHECK PASSED"
 '

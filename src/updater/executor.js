@@ -860,8 +860,11 @@ class NativeReleaseExecutor {
       attempt = { attemptId: retries ? `${attemptId}-r${retries}` : attemptId, baseAttemptId: attemptId, retries, releaseId: payload.releaseId, phase: "downloading", updatedAt: new Date(now).toISOString() };
 
       const staged = this.state.staged;
+      const usesHive = hiveStateFromStore(this.dataFile).configured;
+      // A Hub that enrolled Hive after staging needs the runtime a non-Hive Hub may have gone without.
       const alreadyStaged = staged?.attemptId === attemptId
-        && staged.manifestDigest === verified.manifestDigest && fs.existsSync(releasePath);
+        && staged.manifestDigest === verified.manifestDigest && fs.existsSync(releasePath)
+        && !(usesHive && this.provisionRuntime && fs.existsSync(path.join(releasePath, "requirements-hive.lock")) && !fs.existsSync(path.join(releasePath, ".venv-hive")));
       if (alreadyStaged) {
         // Resume a previously staged release: nothing is downloaded or re-extracted.
       } else {
@@ -897,7 +900,7 @@ class NativeReleaseExecutor {
         fs.renameSync(stagePath, releasePath);
         stagePath = null;
         fsyncDirectory(this.releaseRoot);
-        if (this.provisionRuntime) await this.provisionRuntime(releasePath, payload);
+        if (this.provisionRuntime) await this.provisionRuntime(releasePath, payload, { required: usesHive });
         this.#saveState({ phase: "staged", provisioningReleaseId: null, lastAttempt: this.#attempt(attempt, "staged"),
           staged: { attemptId, releaseId: payload.releaseId, manifestDigest: verified.manifestDigest, sequence: payload.sequence ?? null, reason: null, retryAt: null } });
       }

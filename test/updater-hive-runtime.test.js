@@ -10,7 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 const { spawnSync } = require("node:child_process");
-const { provisionHiveRuntime, detectTarget, hiveStateFromStore } = require("../src/updater/hiveRuntime");
+const { provisionHiveRuntime, detectTarget, hiveStateFromStore, verifyEnvironment } = require("../src/updater/hiveRuntime");
 const { layOut } = require("../scripts/hive-wheelhouse");
 
 const sha256 = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
@@ -104,4 +104,56 @@ test("a release without the Hive lockfile needs no runtime; the Store says wheth
   assert.deepEqual(hiveStateFromStore(store), { configured: false, connectedBefore: false });
   fs.writeFileSync(store, JSON.stringify({ integrations: { hive: { configured: true, enabled: true, status: "connected" } } }));
   assert.deepEqual(hiveStateFromStore(store), { configured: true, connectedBefore: true });
+});
+
+test("a Hub that does not use Hive takes the release without a runtime it cannot build; one that does is refused", { skip }, async (t) => {
+  const cut = (command, args, options) => (args.includes("pip") ? { status: null, error: new Error("killed") } : spawnSync(command, args, options));
+  for (const [label, make, extra, reason] of [
+    ["unsupported ABI", () => release(t, { target: "cp27-mips" }), {}, "HIVE_RUNTIME_ABI_UNSUPPORTED"],
+    ["no Python", () => release(t), { python: "/nonexistent/python3" }, "HIVE_PYTHON_UNAVAILABLE"],
+    ["bad wheel", () => { const r = release(t); fs.appendFileSync(path.join(r.releaseDir, "hive-wheelhouse", r.target, "w00.whl"), "x"); return r; }, {}, "HIVE_WHEELHOUSE_INVALID"],
+    ["no space", () => release(t), { freeBytes: () => 10 }, "INSUFFICIENT_UPDATE_SPACE"],
+    ["interrupted install", () => release(t), { run: cut }, "HIVE_RUNTIME_PROVISION_FAILED"],
+    ["dead adapter", () => release(t, { worker: "import sys\nsys.exit(1)\n" }), {}, "HIVE_RUNTIME_SMOKE_FAILED"],
+  ]) {
+    const optional = make();
+    assert.deepEqual(await optional.provision({ ...extra, required: false }), { provisioned: false, reason }, label);
+    assert.equal(fs.existsSync(path.join(optional.releaseDir, ".venv-hive")), false, label);
+    assert.equal(fs.existsSync(path.join(optional.releaseDir, "hive-wheelhouse")), false, label);
+    assert.equal(fs.statSync(optional.releaseDir).mode & 0o777, 0o555, label);
+    await assert.rejects(async () => make().provision({ ...extra, required: true }), code(reason), label);
+  }
+  const good = release(t);
+  assert.equal((await good.provision({ required: false })).provisioned, true, "and it gets the runtime when it can, ready for later enrolment");
+});
+
+test("the service account is used only to run the sealed result, never while it is being written", { skip }, async (t) => {
+  const r = release(t);
+  const seen = [];
+  const run = (command, args, options) => {
+    const venv = path.join(r.releaseDir, ".venv-hive");
+    const asService = command === "/usr/sbin/runuser";
+    seen.push({ asService, args: asService ? args.slice(3) : [command, ...args], sealed: fs.existsSync(venv) && (fs.statSync(venv).mode & 0o222) === 0 });
+    return asService ? spawnSync(args[3], args.slice(4), options) : spawnSync(command, args, options);
+  };
+  // runAsServiceUser needs root for ownership, so only the command routing is checked here.
+  await r.provision({ run, runAsServiceUser: false });
+  assert.deepEqual(seen.map((step) => step.sealed), [false, false, true, true]);
+  assert.ok(seen.slice(0, 2).every((step) => step.args.includes("-I")), "building is isolated from the environment");
+});
+
+test("the final check refuses links out of the tree, shared files and writable entries", { skip }, async (t) => {
+  const r = release(t);
+  await r.provision();
+  const venv = path.join(r.releaseDir, ".venv-hive");
+  const check = () => verifyEnvironment(venv, { interpreter: PYTHON, asRoot: false });
+  check();
+  const bin = path.join(venv, "bin");
+  const outside = path.join(r.root, "outside"); fs.writeFileSync(outside, "1", { mode: 0o444 });
+  const tamper = (make, undo) => { fs.chmodSync(bin, 0o755); make(); fs.chmodSync(bin, 0o555); assert.throws(check, code("HIVE_RUNTIME_UNSAFE")); fs.chmodSync(bin, 0o755); undo(); fs.chmodSync(bin, 0o555); check(); };
+  const extra = path.join(bin, "extra");
+  tamper(() => fs.symlinkSync(outside, extra), () => fs.unlinkSync(extra));
+  tamper(() => fs.linkSync(outside, extra), () => fs.unlinkSync(extra));
+  tamper(() => fs.writeFileSync(extra, "1", { mode: 0o644 }), () => fs.unlinkSync(extra));
+  tamper(() => fs.symlinkSync("/nonexistent", extra), () => fs.unlinkSync(extra));
 });

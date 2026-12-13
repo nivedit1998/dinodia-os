@@ -1242,3 +1242,23 @@ test("a runtime that cannot be built rejects the update before the app is stoppe
     fail = false;
   }
 });
+
+test("Hive enrolled after a release was staged without its runtime: the release is staged again with the runtime required", async (t) => {
+  const f = fixture(t);
+  const id = releaseId(2);
+  const required = [];
+  const runtime = (executor) => {
+    executor.provisionRuntime = async (releasePath, payload, options) => {
+      required.push(options.required);
+      if (options.required) { fs.chmodSync(releasePath, 0o755); fs.mkdirSync(path.join(releasePath, ".venv-hive")); fs.chmodSync(releasePath, 0o555); }
+    };
+    return executor;
+  };
+  const offer = f.envelope(id, "4.1.0", "attempt-00000001", f.artifactFor(id, [{ name: "requirements-hive.lock", data: Buffer.from("x\n") }]), { sequence: 1 });
+  const held = await runtime(f.build({ authorizeOffline: false })).execute(offer, { authorization: "stage" });
+  assert.equal(held.deferred, true, JSON.stringify(held));
+  const store = f.readStore();
+  fs.writeFileSync(f.dataFile, `${JSON.stringify({ ...store, integrations: { hive: { configured: true } } })}\n`);
+  await runtime(f.build({ authorizeOffline: false })).execute(offer, { authorization: "stage" });
+  assert.deepEqual(required, [false, true]);
+});

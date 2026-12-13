@@ -439,7 +439,11 @@ async function main() {
     rollbackStoreCheck: async ({ previousReleasePath, dataFile: liveStore }) => checkPredecessorLoadsStore({
       previousReleasePath, storeFile: liveStore, scratchRoot: path.join(path.dirname(dataFile), ".updater-preflight"), serviceUser: "dinodia",
     }),
-    provisionRuntime: (releasePath) => provisionHiveRuntime({ releaseDir: releasePath, serviceUser: "dinodia", scratchRoot: path.join(path.dirname(dataFile), ".updater-preflight") }),
+    provisionRuntime: async (releasePath, payload, { required } = {}) => {
+      // Scratch is beside the updater's own state: the service account must not be able to reach it.
+      const result = await provisionHiveRuntime({ releaseDir: releasePath, serviceUser: "dinodia", scratchRoot: path.join(path.dirname(STATE_PATH), "scratch"), required });
+      if (result.reason) console.warn(`[updater] this Hub does not use Hive; release installed without its runtime (${result.reason})`);
+    },
     hubSerial: () => {
       try { return String(JSON.parse(fs.readFileSync(path.join(IDENTITY_PATH, "identity.json"), "utf8")).serial || "") || null; } catch { return null; }
     },
