@@ -8,6 +8,7 @@ const zlib = require("node:zlib");
 const { verifyArtifactDigest, verifyReleaseManifest } = require("./releaseManifest");
 const { activationDecision } = require("./rolloutPolicy");
 const { hiveStateFromStore } = require("./hiveRuntime");
+const { acquireInstallLock } = require("./installLock");
 
 const DEFAULT_LIMITS = Object.freeze({
   manifestBytes: 16 * 1024,
@@ -512,47 +513,12 @@ class NativeReleaseExecutor {
 
   #downloadDir() { return path.join(this.releaseRoot, ".downloads"); }
 
-  /**
-   * Cross-process install lock shared with the manual installers (mkdir is atomic in both Node and bash).
-   * Stale means PROVABLY dead: the owner pid is gone, or the lock was taken before this boot.
-   */
+  /** The one install lock shared with the installers (see installLock.js). Returns its release function. */
   #acquireLock() {
     fs.mkdirSync(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
-    const lock = path.join(path.dirname(this.statePath), "install.lock.d");
-    const conflict = () => Object.assign(new Error("Another installer holds the update lock"), { code: "INSTALLER_CONFLICT" });
-    const read = (directory, name) => { try { return fs.readFileSync(path.join(directory, name), "utf8").trim(); } catch { return ""; } };
-    const boot = this.bootId();
-    const claim = () => {
-      fs.mkdirSync(lock, { mode: 0o700 });
-      if (boot) fs.writeFileSync(path.join(lock, "boot"), `${boot}\n`, { mode: 0o600 });
-      fs.writeFileSync(path.join(lock, "owner"), `${process.pid}\n`, { mode: 0o600 });
-    };
-    try { claim(); } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      const ownerText = read(lock, "owner");
-      const owner = Number(ownerText);
-      const lockBoot = read(lock, "boot");
-      if (!(boot && lockBoot && lockBoot !== boot)) {
-        if (!Number.isSafeInteger(owner) || owner <= 0) {
-          let age = 0;
-          try { age = Date.now() - fs.statSync(lock).mtimeMs; } catch {}
-          if (age < this.limits.lockOwnerGraceMs) throw conflict();
-        } else if (owner !== process.pid) {
-          let alive = false;
-          try { process.kill(owner, 0); alive = true; } catch (killError) { alive = killError.code === "EPERM"; }
-          if (alive) throw conflict();
-        }
-      }
-      // Move the stale lock aside first, and only discard it if it is still the one judged stale.
-      const aside = `${lock}.stale-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
-      try { fs.renameSync(lock, aside); } catch (renameError) { if (renameError.code !== "ENOENT") throw renameError; }
-      if (fs.existsSync(aside)) {
-        if (read(aside, "owner") !== ownerText) { try { fs.renameSync(aside, lock); } catch {} throw conflict(); }
-        fs.rmSync(aside, { recursive: true, force: true });
-      }
-      try { claim(); } catch (claimError) { if (claimError.code === "EEXIST") throw conflict(); throw claimError; }
-    }
-    return () => { try { fs.rmSync(lock, { recursive: true, force: true }); } catch {} };
+    return acquireInstallLock(path.join(path.dirname(this.statePath), "install.lock.d"), {
+      boot: this.bootId(), graceMs: this.limits.lockOwnerGraceMs, clock: this.monotonicNow,
+    }).release;
   }
 
   // ---- download (resumable, streamed to disk, never buffered whole) ---------

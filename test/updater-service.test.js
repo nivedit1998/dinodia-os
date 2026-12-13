@@ -350,7 +350,11 @@ test("installed updater package layout matches systemd and loads all modules fro
   const automationsDir = path.join(release, "src", "automations");
   fs.mkdirSync(updaterDir, { recursive: true });
   fs.mkdirSync(automationsDir, { recursive: true });
-  for (const name of ["service.js", "executor.js", "releaseManifest.js", "rolloutPolicy.js", "retention.js", "hiveRuntime.js"]) {
+  // Exactly what the installer copies, so a new module cannot be left out of the installed updater.
+  const installer = fs.readFileSync(path.join(__dirname, "..", "scripts", "install-updater-service.sh"), "utf8");
+  const installed = installer.match(/^for name in (.+?); do install .*src\/updater\/\$name/m)?.[1].split(" ");
+  assert.ok(installed?.includes("installLock.js"));
+  for (const name of installed) {
     fs.copyFileSync(path.join(__dirname, "..", "src", "updater", name), path.join(updaterDir, name));
   }
   fs.copyFileSync(path.join(__dirname, "..", "src", "automations", "constants.js"), path.join(automationsDir, "constants.js"));

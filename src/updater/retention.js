@@ -19,6 +19,13 @@ const path = require("node:path");
 
 const RELEASE_NAME = /^native-v2-[a-f0-9]{24}$/;
 
+/** A manual installer stages before it takes the lock: leave its directory while that process lives. */
+function stageInUse(name) {
+  const pid = Number(/^\.staging-native-v2-[a-f0-9]{24}-(\d+)$/.exec(name)?.[1]);
+  if (!pid) return false;
+  try { process.kill(pid, 0); return true; } catch (error) { return error.code === "EPERM"; }
+}
+
 /** The canonical path of a root directory (a root reached through a symlinked parent still works). */
 function canonicalRoot(root) {
   const resolved = path.resolve(root);
@@ -83,7 +90,7 @@ function planRetention({ releaseRoot, keep = [], keepAllReleases = false, update
       const target = linkTargetName(root, name);
       // Only a symlink that points at a release we remove, or at nothing at all, is installer bookkeeping we may clear.
       if (target && !target.outside && (keepAllReleases ? !realDirectoryUnder(root, target.name) : (!protect.has(target.name) || !realDirectoryUnder(root, target.name)))) remove.push({ kind: "previous-link", path: path.join(root, name), name });
-    } else if (STAGE_NAME.test(name) && realDirectoryUnder(root, name)) {
+    } else if (STAGE_NAME.test(name) && !stageInUse(name) && realDirectoryUnder(root, name)) {
       remove.push({ kind: "stage", path: path.join(root, name), name });
     }
   }

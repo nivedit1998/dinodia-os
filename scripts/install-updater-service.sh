@@ -6,7 +6,7 @@ source_dir="$(realpath -e "${1:?reviewed release directory required}")"
 build_id="${2:?reviewed build identity required}"
 [[ "$build_id" =~ ^native-v2-[a-f0-9]{24}$ ]] || { echo "Invalid Native V2 updater release identity." >&2; exit 1; }
 [[ "$source_dir" == "/opt/dinodia-os-releases/$build_id" ]] || { echo "Updater source is outside the immutable reviewed release." >&2; exit 1; }
-[[ -f "$source_dir/src/updater/service.js" && -f "$source_dir/src/updater/executor.js" && -f "$source_dir/src/updater/releaseManifest.js" && -f "$source_dir/src/updater/rolloutPolicy.js" && -f "$source_dir/src/updater/retention.js" && -f "$source_dir/src/automations/constants.js" && -f "$source_dir/systemd/dinodia-os-updater.service" ]] || { echo "The reviewed updater package is incomplete." >&2; exit 1; }
+[[ -f "$source_dir/src/updater/service.js" && -f "$source_dir/src/updater/executor.js" && -f "$source_dir/src/updater/releaseManifest.js" && -f "$source_dir/src/updater/rolloutPolicy.js" && -f "$source_dir/src/updater/retention.js" && -f "$source_dir/src/updater/installLock.js" && -f "$source_dir/src/automations/constants.js" && -f "$source_dir/systemd/dinodia-os-updater.service" ]] || { echo "The reviewed updater package is incomplete." >&2; exit 1; }
 id dinodia >/dev/null 2>&1 || { echo "The existing Dinodia service account is unavailable." >&2; exit 1; }
 
 expected_trust="${DINODIA_EXPECTED_UPDATER_TRUST:-}"
@@ -92,22 +92,12 @@ install -d -o root -g root -m 0755 "$root" "$release_root"
 # Hold the shared install lock (unless the application installer that called us already does), so updater
 # retention or recovery can never run against a half-installed updater.
 install_lock=/var/lib/dinodia-os-updater/install.lock.d
-lock_taken=0
-release_install_lock() { if [[ "$lock_taken" -eq 1 ]]; then rm -rf -- "$install_lock"; lock_taken=0; fi; }
-lock_owner="$(cat "$install_lock/owner" 2>/dev/null || true)"
-if [[ "$lock_owner" != "$PPID" ]]; then
-  if ! mkdir "$install_lock" 2>/dev/null; then
-    lock_boot="$(cat "$install_lock/boot" 2>/dev/null || true)"
-    boot="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || true)"
-    if [[ -z "$lock_boot" || -z "$boot" || "$lock_boot" == "$boot" ]]; then
-      if [[ ! "$lock_owner" =~ ^[0-9]+$ ]] || kill -0 "$lock_owner" 2>/dev/null; then echo "Another installer or update holds the update lock; nothing was changed." >&2; exit 1; fi
-    fi
-    rm -rf -- "$install_lock"
-    mkdir "$install_lock" 2>/dev/null || { echo "Could not take the update lock." >&2; exit 1; }
-  fi
-  lock_taken=1
-  cat /proc/sys/kernel/random/boot_id >"$install_lock/boot" 2>/dev/null || true
-  echo "$$" >"$install_lock/owner"
+lock_tool="$source_dir/src/updater/installLock.js"
+lock_holder=""
+release_install_lock() { if [[ -n "$lock_holder" ]]; then node "$lock_tool" release "$install_lock" "$lock_holder" || true; lock_holder=""; fi; }
+if [[ "$(cat "$install_lock/owner" 2>/dev/null || true)" != "$PPID" ]]; then
+  # The same code and rules as the running updater: exclusive, and only a provably stale lock is replaced.
+  lock_holder="$(node "$lock_tool" acquire "$install_lock" "$$")" || { echo "Another installer or update holds the update lock; nothing was changed." >&2; exit 1; }
   trap release_install_lock EXIT
 fi
 stage="$(mktemp -d "$release_root/.stage-$build_id.XXXXXX")"
@@ -190,7 +180,7 @@ restore() {
 trap restore EXIT
 
 install -d -o root -g root -m 0755 "$stage/src/updater" "$stage/src/automations"
-for name in service.js executor.js releaseManifest.js rolloutPolicy.js retention.js hiveRuntime.js; do install -o root -g root -m 0444 "$source_dir/src/updater/$name" "$stage/src/updater/$name"; done
+for name in service.js executor.js releaseManifest.js rolloutPolicy.js retention.js hiveRuntime.js installLock.js; do install -o root -g root -m 0444 "$source_dir/src/updater/$name" "$stage/src/updater/$name"; done
 install -o root -g root -m 0444 "$source_dir/src/automations/constants.js" "$stage/src/automations/constants.js"
 install -o root -g root -m 0444 "$source_dir/systemd/dinodia-os-updater.service" "$stage/dinodia-os-updater.service"
 chown -R root:root "$stage"
