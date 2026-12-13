@@ -54,9 +54,9 @@ function release(t, { worker = WORKER, target = detectTarget({ python: PYTHON })
 const unsealed = (dir) => { fs.chmodSync(dir, 0o755); return dir; };
 const code = (expected) => ({ code: expected });
 
-test("the runtime is built offline at the release's final path, answers as an adapter, and is sealed", { skip }, (t) => {
+test("the runtime is built offline at the release's final path, answers as an adapter, and is sealed", { skip }, async (t) => {
   const r = release(t);
-  assert.deepEqual(r.provision(), { provisioned: true, target: r.target });
+  assert.deepEqual(await r.provision(), { provisioned: true, target: r.target });
   const interpreter = path.join(r.releaseDir, ".venv-hive", "bin", "python");
   assert.equal(spawnSync(interpreter, ["-c", "import apyhiveapi, sys; print(sys.prefix)"], { encoding: "utf8" }).stdout.trim(), fs.realpathSync(path.join(r.releaseDir, ".venv-hive")));
   assert.equal(fs.statSync(path.join(r.releaseDir, ".venv-hive")).mode & 0o222, 0, "read-only");
@@ -65,41 +65,41 @@ test("the runtime is built offline at the release's final path, answers as an ad
   assert.deepEqual(fs.readdirSync(path.join(r.root, "scratch")), []);
 });
 
-test("missing, mismatched, unlisted or wrong-ABI wheels reject the release with a reason", { skip }, (t) => {
+test("missing, mismatched, unlisted or wrong-ABI wheels reject the release with a reason", { skip }, async (t) => {
   const missing = release(t);
   unsealed(missing.releaseDir); fs.rmSync(path.join(missing.releaseDir, "hive-wheelhouse"), { recursive: true });
-  assert.throws(() => missing.provision(), code("HIVE_WHEELHOUSE_MISSING"));
+  await assert.rejects(async () => missing.provision(), code("HIVE_WHEELHOUSE_MISSING"));
   const abi = release(t, { target: "cp27-mips" });
-  assert.throws(() => abi.provision(), code("HIVE_RUNTIME_ABI_UNSUPPORTED"));
+  await assert.rejects(async () => abi.provision(), code("HIVE_RUNTIME_ABI_UNSUPPORTED"));
   const altered = release(t);
   fs.appendFileSync(path.join(altered.releaseDir, "hive-wheelhouse", altered.target, "w00.whl"), "x");
-  assert.throws(() => altered.provision(), code("HIVE_WHEELHOUSE_INVALID"));
+  await assert.rejects(async () => altered.provision(), code("HIVE_WHEELHOUSE_INVALID"));
   const extra = release(t);
   fs.writeFileSync(path.join(extra.releaseDir, "hive-wheelhouse", extra.target, "w99.whl"), "x");
-  assert.throws(() => extra.provision(), code("HIVE_WHEELHOUSE_INVALID"));
+  await assert.rejects(async () => extra.provision(), code("HIVE_WHEELHOUSE_INVALID"));
   const relocked = release(t);
   unsealed(relocked.releaseDir); fs.appendFileSync(path.join(relocked.releaseDir, "requirements-hive.lock"), "# changed\n");
-  assert.throws(() => relocked.provision(), code("HIVE_WHEELHOUSE_INVALID"));
+  await assert.rejects(async () => relocked.provision(), code("HIVE_WHEELHOUSE_INVALID"));
   for (const r of [missing, abi, altered, extra, relocked]) assert.equal(fs.existsSync(path.join(r.releaseDir, ".venv-hive")), false);
-  assert.throws(() => release(t).provision({ python: "/nonexistent/python3" }), code("HIVE_PYTHON_UNAVAILABLE"));
+  await assert.rejects(async () => release(t).provision({ python: "/nonexistent/python3" }), code("HIVE_PYTHON_UNAVAILABLE"));
 });
 
-test("not enough space, an interrupted install and a dead adapter are all reported and leave no scratch", { skip }, (t) => {
+test("not enough space, an interrupted install and a dead adapter are all reported and leave no scratch", { skip }, async (t) => {
   const full = release(t);
-  assert.throws(() => full.provision({ freeBytes: () => 10 }), code("INSUFFICIENT_UPDATE_SPACE"));
+  await assert.rejects(async () => full.provision({ freeBytes: () => 10 }), code("INSUFFICIENT_UPDATE_SPACE"));
   const cut = release(t);
   const run = (command, args, options) => (args.includes("pip") ? { status: null, error: new Error("killed") } : spawnSync(command, args, options));
-  assert.throws(() => cut.provision({ run }), code("HIVE_RUNTIME_PROVISION_FAILED"));
+  await assert.rejects(async () => cut.provision({ run }), code("HIVE_RUNTIME_PROVISION_FAILED"));
   assert.deepEqual(fs.readdirSync(path.join(cut.root, "scratch")), []);
   assert.equal(fs.statSync(cut.releaseDir).mode & 0o777, 0o555);
   const dead = release(t, { worker: "import sys\nsys.exit(1)\n" });
-  assert.throws(() => dead.provision(), code("HIVE_RUNTIME_SMOKE_FAILED"));
+  await assert.rejects(async () => dead.provision(), code("HIVE_RUNTIME_SMOKE_FAILED"));
 });
 
-test("a release without the Hive lockfile needs no runtime; the Store says whether a Hub uses Hive", (t) => {
+test("a release without the Hive lockfile needs no runtime; the Store says whether a Hub uses Hive", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "dinodia-hive-state-"));
   t.after(() => remove(root));
-  assert.deepEqual(provisionHiveRuntime({ releaseDir: root, scratchRoot: path.join(root, "s") }), { provisioned: false });
+  assert.deepEqual(await provisionHiveRuntime({ releaseDir: root, scratchRoot: path.join(root, "s") }), { provisioned: false });
   const store = path.join(root, "dinodia.json");
   assert.deepEqual(hiveStateFromStore(store), { configured: false, connectedBefore: false });
   fs.writeFileSync(store, JSON.stringify({ integrations: { hive: { configured: true, enabled: true, status: "connected" } } }));

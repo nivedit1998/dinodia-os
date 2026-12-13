@@ -41,9 +41,21 @@ function socketCall(request, { timeoutMs = 4000 } = {}) {
 }
 const status = async () => (await socketCall({ operation: "status" })).status;
 const apply = async (envelope, authorization = "current") => {
-  const result = await socketCall({ operation: "apply", envelope, authorization: authorization === "current" ? Number(process.hrtime.bigint() / 1000000n) + 19_000 : authorization });
+  // Staging can outlast the control socket's idle limit. As the Hub app does, treat a dropped reply as
+  // "still working", wait, and present the same offer again with a fresh lease.
+  const send = async (request) => {
+    try { const reply = await socketCall(request); if (reply) return reply; } catch {}
+    const deadline = Date.now() + 240_000;
+    for (;;) {
+      await sleep(1_000);
+      const s = await status().catch(() => null);
+      if (s && !s.busy) return s.phase === "staged" && s.deferred?.reason === "awaiting_current_authorization" ? { ok: true, deferred: true, reason: s.deferred.reason } : { ok: s.phase !== "failed", status: s };
+      if (Date.now() > deadline) throw new Error("the updater did not finish staging");
+    }
+  };
+  const result = await send({ operation: "apply", envelope, authorization: authorization === "current" ? Number(process.hrtime.bigint() / 1000000n) + 19_000 : authorization });
   if (authorization === "current" && result?.deferred && result.reason === "awaiting_current_authorization") {
-    return socketCall({ operation: "apply", envelope, authorization: authorization === "current" ? Number(process.hrtime.bigint() / 1000000n) + 19_000 : authorization });
+    return send({ operation: "apply", envelope, authorization: authorization === "current" ? Number(process.hrtime.bigint() / 1000000n) + 19_000 : authorization });
   }
   return result;
 };

@@ -11,7 +11,26 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
+
+/** spawnSync's result shape without blocking the updater: its status socket must keep answering. */
+function runAsync(command, args, { timeout = 60_000, maxBuffer = 1024 * 1024, input, env } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = spawn(command, args, { env, stdio: ["pipe", "pipe", "pipe"], detached: true }); }
+    catch (error) { return resolve({ status: null, stdout: "", stderr: "", error }); }
+    let stdout = ""; let failure = null; let done = false;
+    const kill = (reason) => { failure = failure || new Error(reason); try { process.kill(-child.pid, "SIGKILL"); } catch { child.kill("SIGKILL"); } };
+    const timer = setTimeout(() => kill("timed out"), timeout);
+    const finish = (status, error) => { if (done) return; done = true; clearTimeout(timer); resolve({ status, stdout, stderr: "", error: error || failure || undefined }); };
+    child.stdout.on("data", (chunk) => { stdout += chunk; if (stdout.length > maxBuffer) kill("output limit"); });
+    child.stderr.resume();
+    child.stdin.on("error", () => {});
+    child.on("error", (error) => finish(null, error));
+    child.on("close", (code) => finish(code));
+    child.stdin.end(input || "");
+  });
+}
 
 const WHEELHOUSE_DIR = "hive-wheelhouse";
 const LOCK_FILE = "requirements-hive.lock";
@@ -94,17 +113,17 @@ function sealEnvironment(directory, asRoot) {
  * Build <releaseDir>/.venv-hive from the packaged wheels and prove the adapter starts. `releaseDir` must
  * be the release's final path. Throws a coded error; the caller discards the release on any failure.
  */
-function provisionHiveRuntime({
+async function provisionHiveRuntime({
   releaseDir, scratchRoot, serviceUser = "dinodia", runAsServiceUser = process.getuid?.() === 0, python = "/usr/bin/python3",
   minimumFreeBytes = 128 * 1024 * 1024, freeBytes = (dir) => { const disk = fs.statfsSync(dir); return Number(disk.bavail) * Number(disk.bsize); },
-  run = spawnSync, timeoutMs = 10 * 60_000,
+  run = runAsync, probe = spawnSync, timeoutMs = 10 * 60_000,
 }) {
   if (!fs.existsSync(path.join(releaseDir, LOCK_FILE))) return { provisioned: false };
-  const target = detectTarget({ python, run });
+  const target = detectTarget({ python, run: probe });
   const wheelhouse = readWheelhouse(releaseDir, target);
   // Wheels unpack to several times their size; keep a margin for the Store snapshot and logs.
   if (freeBytes(releaseDir) < wheelhouse.bytes * 6 + minimumFreeBytes) fail("INSUFFICIENT_UPDATE_SPACE", "Not enough space for the Hive runtime");
-  const owner = runAsServiceUser ? accountIds(serviceUser, run) : null;
+  const owner = runAsServiceUser ? accountIds(serviceUser, probe) : null;
   fs.mkdirSync(scratchRoot, { recursive: true, mode: 0o711 });
   const scratch = fs.mkdtempSync(path.join(scratchRoot, "hive-runtime-"));
   const venv = path.join(releaseDir, VENV_DIR);
@@ -124,13 +143,13 @@ function provisionHiveRuntime({
     fs.mkdirSync(venv, { mode: 0o755 });
     if (owner) fs.chownSync(venv, owner.uid, owner.gid);
     fs.chmodSync(releaseDir, releaseMode);
-    if (!ok(asService(python, ["-m", "venv", venv]))) fail("HIVE_RUNTIME_PROVISION_FAILED", "The Python environment could not be created");
+    if (!ok(await asService(python, ["-m", "venv", venv]))) fail("HIVE_RUNTIME_PROVISION_FAILED", "The Python environment could not be created");
     const interpreter = path.join(venv, "bin", "python");
-    if (!ok(asService(interpreter, ["-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-index", "--find-links", wheels,
+    if (!ok(await asService(interpreter, ["-m", "pip", "install", "--disable-pip-version-check", "--no-cache-dir", "--no-index", "--find-links", wheels,
       "--only-binary=:all:", "--require-hashes", "-r", path.join(releaseDir, LOCK_FILE)]))) fail("HIVE_RUNTIME_PROVISION_FAILED", "The pinned Hive packages could not be installed");
-    if (!ok(asService(interpreter, ["-c", "from apyhiveapi import Hive"]))) fail("HIVE_RUNTIME_SMOKE_FAILED", "The Hive library does not import");
+    if (!ok(await asService(interpreter, ["-c", "from apyhiveapi import Hive"]))) fail("HIVE_RUNTIME_SMOKE_FAILED", "The Hive library does not import");
     const worker = path.join(releaseDir, "src", "integrations", "hive", "python", "hive_worker.py");
-    const smoke = asService(interpreter, [worker], { input: `${JSON.stringify({ protocolVersion: 1, id: "smoke", operation: "initialize", payload: {} })}\n`, timeout: 30_000 });
+    const smoke = await asService(interpreter, [worker], { input: `${JSON.stringify({ protocolVersion: 1, id: "smoke", operation: "initialize", payload: {} })}\n`, timeout: 30_000 });
     let answered = false;
     try { const reply = JSON.parse(String(smoke.stdout || "").split("\n")[0]); answered = reply.id === "smoke" && reply.ok === true; } catch {}
     if (!ok(smoke) || !answered) fail("HIVE_RUNTIME_SMOKE_FAILED", "The Hive adapter did not answer");
