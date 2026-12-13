@@ -1198,3 +1198,47 @@ test("a manual install made after the interruption is accepted only when it prov
   assert.equal(f.state().lastAttempt.result, "superseded_by_manual_install");
 });
 
+
+// ---- doc 15.ae finding 6: Hive runtime -----------------------------------------------------------
+
+const hiveStore = (f, hive) => { const store = f.readStore(); fs.writeFileSync(f.dataFile, `${JSON.stringify({ ...store, integrations: { hive } })}\n`, { mode: 0o600 }); };
+function withHiveHealth(f, evidence) {
+  const original = f.executor.healthCheck;
+  f.executor.healthCheck = async (id) => ({ ...await original(id), hive: evidence(id) });
+}
+
+for (const [label, status, evidence, ok] of [
+  ["connected before and reconnects", "connected", { runtimeReady: true, status: "connected", polledSinceStart: true }, true],
+  ["connected before and only shows the stored status", "connected", { runtimeReady: true, status: "connected", polledSinceStart: false }, false],
+  ["needed sign-in before and the adapter runs", "reauth_required", { runtimeReady: true, status: "reauth_required", polledSinceStart: false }, true],
+  ["adapter does not run", "reauth_required", { runtimeReady: false, status: "degraded", polledSinceStart: false }, false],
+]) {
+  test(`configured Hive Hub, ${label}: ${ok ? "commits" : "rolls back"}`, async (t) => {
+    const f = fixture(t, { limits: { hiveReadyAttempts: 2 } });
+    hiveStore(f, { configured: true, enabled: true, status });
+    withHiveHealth(f, (id) => (id === releaseId(1) ? {} : evidence));
+    const result = await f.executor.execute(f.envelope(releaseId(2), "4.1.0", "attempt-00000001", f.artifactFor(releaseId(2)), { sequence: 1 }));
+    assert.equal(result.ok, ok, JSON.stringify(result));
+    assert.equal(f.activeBuild(), ok ? releaseId(2) : releaseId(1));
+    if (!ok) assert.equal(result.code, "HIVE_READINESS_FAILED");
+  });
+}
+
+test("a runtime that cannot be built rejects the update before the app is stopped and leaves no release behind", async (t) => {
+  for (const crash of [false, true]) {
+    const f = fixture(t);
+    let fail = true;
+    f.executor.provisionRuntime = async () => { if (fail) throw crash ? Object.assign(new Error("power loss"), { simulatedPowerLoss: true }) : Object.assign(new Error("abi"), { code: "HIVE_RUNTIME_ABI_UNSUPPORTED" }); };
+    const offer = f.envelope(releaseId(2), "4.1.0", "attempt-00000001", f.artifactFor(releaseId(2)), { sequence: 1 });
+    if (crash) {
+      await assert.rejects(f.executor.execute(offer), { simulatedPowerLoss: true });
+      assert.equal(f.state().provisioningReleaseId, releaseId(2));
+      await f.build().recoverInterruptedAttempt();
+    } else assert.equal((await f.executor.execute(offer)).code, "HIVE_RUNTIME_ABI_UNSUPPORTED");
+    assert.equal(fs.existsSync(path.join(f.releaseRoot, releaseId(2))), false);
+    assert.equal(f.calls.stop, 0);
+    assert.equal(f.activeBuild(), releaseId(1));
+    assert.equal(f.state().provisioningReleaseId, null);
+    fail = false;
+  }
+});

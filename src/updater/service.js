@@ -8,6 +8,7 @@ const { spawnSync } = require("node:child_process");
 const { NativeReleaseExecutor, sha256File } = require("./executor");
 const { NATIVE_AUTOMATION_STORE_VERSION } = require("../automations/constants");
 const { APPROVED_MAX_MANIFEST_LIFETIME_MS } = require("./releaseManifest");
+const { provisionHiveRuntime } = require("./hiveRuntime");
 
 const POLICY_PATH = "/etc/dinodia-os/updater-policy.json";
 const SOCKET_PATH = "/run/dinodia-os-updater/control.sock";
@@ -438,6 +439,7 @@ async function main() {
     rollbackStoreCheck: async ({ previousReleasePath, dataFile: liveStore }) => checkPredecessorLoadsStore({
       previousReleasePath, storeFile: liveStore, scratchRoot: path.join(path.dirname(dataFile), ".updater-preflight"), serviceUser: "dinodia",
     }),
+    provisionRuntime: (releasePath) => provisionHiveRuntime({ releaseDir: releasePath, serviceUser: "dinodia", scratchRoot: path.join(path.dirname(dataFile), ".updater-preflight") }),
     hubSerial: () => {
       try { return String(JSON.parse(fs.readFileSync(path.join(IDENTITY_PATH, "identity.json"), "utf8")).serial || "") || null; } catch { return null; }
     },
@@ -460,7 +462,7 @@ async function main() {
         const build = JSON.parse(fs.readFileSync(path.join(fs.realpathSync(CURRENT_LINK), "BUILD.json"), "utf8"));
         if (build.mode !== "native-v2" || build.buildId !== expectedBuildId
           || Number(build.storeSchemaVersion ?? body.storeSchemaVersion) !== policy.storeSchemaVersion) return { ok: false };
-        return { ok: true, mode: "native-v2", buildId: build.buildId };
+        return { ok: true, mode: "native-v2", buildId: build.buildId, hive: body.integrations.hive || null };
       } catch { return { ok: false }; }
       finally { clearTimeout(timeout); }
     },

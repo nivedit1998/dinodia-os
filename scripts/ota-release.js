@@ -23,12 +23,14 @@ const os = require("node:os");
 const path = require("node:path");
 const zlib = require("node:zlib");
 const { spawnSync } = require("node:child_process");
+const { readWheelhouse, WHEELHOUSE_DIR, LOCK_FILE } = require("../src/updater/hiveRuntime");
+const { TARGETS: HIVE_TARGETS } = require("./hive-wheelhouse");
 const { canonicalJson, strictUtc, verifyReleaseManifest, verifyArtifactDigest, V2_ROLLBACK_POLICY, V2_STORE_COMPATIBILITY, APPROVED_MAX_MANIFEST_LIFETIME_MS } = require("../src/updater/releaseManifest");
 const { safeArchivePath, extractSafeUstarGzipFile, sha256File } = require("../src/updater/executor");
 const { packageSourceFingerprint, hostScopeDigest } = require("../src/updater/service");
 const { NATIVE_AUTOMATION_STORE_VERSION } = require("../src/automations/constants");
 
-const INCLUDE_ROOTS = ["src", "public", "scripts", "docker", "systemd", "docs"];
+const INCLUDE_ROOTS = ["src", "public", "scripts", "docker", "systemd", "docs", "hive-wheelhouse"];
 const INCLUDE_FILES = ["Dockerfile", "docker-compose.yml", "package.json", "package-lock.json", ".env.example", "requirements-hive.in", "requirements-hive.lock", "THIRD_PARTY_NOTICES.md"];
 const LEDGER_NAME = "ledger.jsonl";
 const TEST_KEY_PREFIX = "TEST-";
@@ -229,6 +231,16 @@ function loadPublicKey(file) {
   return key;
 }
 
+/** The Hive wheels a release carries, verified against its lockfile; null when it carries none. */
+function packagedHiveRuntime(sourceDir) {
+  if (!fs.existsSync(path.join(sourceDir, LOCK_FILE)) || !fs.existsSync(path.join(sourceDir, WHEELHOUSE_DIR))) return null;
+  const targets = Object.keys(HIVE_TARGETS);
+  for (const name of fs.readdirSync(path.join(sourceDir, WHEELHOUSE_DIR))) if (!targets.includes(name)) fail(`unexpected entry in ${WHEELHOUSE_DIR}: ${name}`);
+  try {
+    return { targets: targets.map((target) => { const house = readWheelhouse(sourceDir, target); return { target, wheels: house.wheels.length, bytes: house.bytes }; }) };
+  } catch (error) { return fail(`Hive wheelhouse is not usable: ${error.code || error.message}`); }
+}
+
 // ---- commands --------------------------------------------------------------------------------------
 
 function keygenTest(options) {
@@ -259,11 +271,12 @@ function prepare(options) {
     if (dirty.stdout.trim()) fail("the source tree has uncommitted changes; build releases only from a clean, committed tree");
   }
   const releaseId = packageSourceFingerprint(source);
+  const hiveRuntime = packagedHiveRuntime(source);
   const { bytes, entries, expandedBytes, modulesVerified } = buildArtifact(source, { allowUnverifiedModules: options["allow-unverified-modules"] === true });
   const digest = sha256(bytes);
   const record = {
     schema: "dinodia.ota.release-record.v1", releaseId, releaseVersion: version, sequence, sourceCommit: commit,
-    artifactSha256: digest, artifactSize: bytes.length, entries, expandedBytes, modulesVerified,
+    artifactSha256: digest, artifactSize: bytes.length, entries, expandedBytes, modulesVerified, hiveRuntime,
     storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION, hostScopeDigest: hostScopeDigest(source),
     minimumPredecessorVersion: options["predecessor-min"] || null, maximumPredecessorVersion: options["predecessor-max"] || null,
   };
@@ -345,6 +358,7 @@ function sign(options) {
     // summary; --execute later signs THESE bytes (never a re-built payload with new timestamps).
     const record = readJson(need(options, "release-record"));
     if (record.modulesVerified !== true && !keyId.startsWith(TEST_KEY_PREFIX)) fail("this release was prepared from a node_modules tree that does not match package-lock.json; only TEST keys may sign it");
+    if (!record.hiveRuntime && !keyId.startsWith(TEST_KEY_PREFIX)) fail("this release carries no Hive wheelhouse (run scripts/hive-wheelhouse.js before prepare); only TEST keys may sign it");
     const hubs = options.hub || fail("--hub SERIAL is required (explicit allowlist; no wildcard cohorts)");
     if (new Set(hubs).size !== hubs.length) fail("each --hub may appear once");
     // A wave of more than one Hub needs the approver to state its exact size (D29 pilot: one Hub).
@@ -460,6 +474,7 @@ async function verify(options) {
   if (!verifyArtifactDigest(bytes, manifest.payload.artifactSha256) || bytes.length !== manifest.payload.artifactSize) fail("artifact bytes do not match the signed digest and size");
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dinodia-ota-verify-"));
   let verifiedDependencies = 0;
+  let hiveRuntime = null;
   try {
     const extracted = path.join(tmp, "x");
     await extractSafeUstarGzipFile(artifactPath, extracted);
@@ -470,9 +485,11 @@ async function verify(options) {
     const dependencies = checkPackagedDependencies(extracted);
     if (dependencies.problems.length) fail(`packaged dependencies do not match the lockfile:\n  ${dependencies.problems.slice(0, 10).join("\n  ")}`);
     verifiedDependencies = dependencies.packages;
+    hiveRuntime = packagedHiveRuntime(extracted);
+    if (!hiveRuntime && !String(manifest.payload.signingKeyId).startsWith(TEST_KEY_PREFIX)) fail("the artifact carries no Hive wheelhouse");
     if (options["predecessor-source"] && hostScopeDigest(extracted) !== hostScopeDigest(path.resolve(options["predecessor-source"]))) fail("host-scope files differ from the predecessor: not OTA-eligible");
   } finally { fs.rmSync(tmp, { recursive: true, force: true }); }
-  const result = { ok: true, manifestDigest: verified.manifestDigest, artifactSha256: manifest.payload.artifactSha256, releaseId: manifest.payload.releaseId, sequence: manifest.payload.sequence, hubs: manifest.payload.targetHubSerials, packagedDependenciesVerified: verifiedDependencies };
+  const result = { ok: true, manifestDigest: verified.manifestDigest, artifactSha256: manifest.payload.artifactSha256, releaseId: manifest.payload.releaseId, sequence: manifest.payload.sequence, hubs: manifest.payload.targetHubSerials, packagedDependenciesVerified: verifiedDependencies, hiveRuntime };
   if (options.ledger) ledgerAppend(path.resolve(options.ledger), { event: "VERIFIED", releaseId: result.releaseId, attemptId: manifest.payload.attemptId, manifestDigest: result.manifestDigest, artifactSha256: result.artifactSha256 });
   return result;
 }

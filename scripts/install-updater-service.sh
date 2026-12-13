@@ -190,7 +190,7 @@ restore() {
 trap restore EXIT
 
 install -d -o root -g root -m 0755 "$stage/src/updater" "$stage/src/automations"
-for name in service.js executor.js releaseManifest.js rolloutPolicy.js retention.js; do install -o root -g root -m 0444 "$source_dir/src/updater/$name" "$stage/src/updater/$name"; done
+for name in service.js executor.js releaseManifest.js rolloutPolicy.js retention.js hiveRuntime.js; do install -o root -g root -m 0444 "$source_dir/src/updater/$name" "$stage/src/updater/$name"; done
 install -o root -g root -m 0444 "$source_dir/src/automations/constants.js" "$stage/src/automations/constants.js"
 install -o root -g root -m 0444 "$source_dir/systemd/dinodia-os-updater.service" "$stage/dinodia-os-updater.service"
 chown -R root:root "$stage"

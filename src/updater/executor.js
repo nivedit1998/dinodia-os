@@ -7,6 +7,7 @@ const path = require("node:path");
 const zlib = require("node:zlib");
 const { verifyArtifactDigest, verifyReleaseManifest } = require("./releaseManifest");
 const { activationDecision } = require("./rolloutPolicy");
+const { hiveStateFromStore } = require("./hiveRuntime");
 
 const DEFAULT_LIMITS = Object.freeze({
   manifestBytes: 16 * 1024,
@@ -29,6 +30,8 @@ const DEFAULT_LIMITS = Object.freeze({
   admissionsPerAttempt: 3,
   // A lock directory without a readable owner is another installer between mkdir and write.
   lockOwnerGraceMs: 60_000,
+  // A configured Hive Hub must show a working adapter (and reconnect, if it was connected) to commit.
+  hiveReadyAttempts: 18,
   // Staging needs room for the archive, its extraction and the store snapshot. Releases expand
   // roughly 14x; the estimate is bounded by expandedBytes and never below this floor.
   expansionFactor: 16,
@@ -345,6 +348,7 @@ class NativeReleaseExecutor {
     onPersist = null,
     updaterReleaseRoot = null,
     updaterCurrentLink = null,
+    provisionRuntime = null,
     bootId = () => { try { return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim(); } catch { return null; } },
   } = {}) {
     if (!policy || !releaseRoot || !currentLink || !statePath || !envPath || !dataFile
@@ -382,6 +386,8 @@ class NativeReleaseExecutor {
     this.updaterReleaseRoot = updaterReleaseRoot ? path.resolve(updaterReleaseRoot) : null;
     this.updaterCurrentLink = updaterCurrentLink ? path.resolve(updaterCurrentLink) : null;
     this.bootId = bootId;
+    this.provisionRuntime = typeof provisionRuntime === "function" ? provisionRuntime : null;
+    this.lastHealth = null;
     this.busy = false;
     this.recoveryPending = false;
     this.state = this.#readState();
@@ -670,6 +676,7 @@ class NativeReleaseExecutor {
   async #health(expectedBuildId, attempts = this.limits.healthAttempts) {
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       const result = await this.healthCheck(expectedBuildId);
+      this.lastHealth = result;
       if (result?.ok === true && result.mode === "native-v2" && result.buildId === expectedBuildId) return true;
       if (attempt + 1 < attempts) await this.sleep(this.limits.healthDelayMs);
     }
@@ -688,6 +695,22 @@ class NativeReleaseExecutor {
       if (stable?.ok !== true || stable.restarts !== baseline.restarts) return false;
     }
     return true;
+  }
+
+  /**
+   * Hive cloud sign-in is outside an update's control, so a Hub that was not connected before only has to
+   * show a running adapter. A Hub that was connected must connect again, on evidence from this process.
+   */
+  async #hiveReady(expectedBuildId, hive) {
+    if (hive?.configured !== true) return true;
+    for (let attempt = 0; attempt < this.limits.hiveReadyAttempts; attempt += 1) {
+      if (await this.#health(expectedBuildId, 1)) {
+        const seen = this.lastHealth?.hive;
+        if (seen?.runtimeReady === true && (hive.connectedBefore !== true || (seen.status === "connected" && seen.polledSinceStart === true))) return true;
+      }
+      if (attempt + 1 < this.limits.hiveReadyAttempts) await this.sleep(this.limits.probationDelayMs);
+    }
+    return false;
   }
 
   // ---- application rollback: switches code only, NEVER the household Store ---
@@ -903,10 +926,13 @@ class NativeReleaseExecutor {
         fs.writeFileSync(path.join(stagePath, "BUILD.json"), `${JSON.stringify(buildRecord)}\n`, { mode: 0o644, flag: "wx" });
         sealReleaseForRuntime(stagePath);
         await this.storePreflight(stagePath, payload, { previousReleasePath: previous.resolved });
+        // Recorded before the rename: a crash while the runtime is built leaves a directory recovery removes.
+        this.#saveState({ provisioningReleaseId: payload.releaseId });
         fs.renameSync(stagePath, releasePath);
         stagePath = null;
         fsyncDirectory(this.releaseRoot);
-        this.#saveState({ phase: "staged", lastAttempt: this.#attempt(attempt, "staged"),
+        if (this.provisionRuntime) await this.provisionRuntime(releasePath, payload);
+        this.#saveState({ phase: "staged", provisioningReleaseId: null, lastAttempt: this.#attempt(attempt, "staged"),
           staged: { attemptId, releaseId: payload.releaseId, manifestDigest: verified.manifestDigest, sequence: payload.sequence ?? null, reason: null, retryAt: null } });
       }
 
@@ -925,6 +951,7 @@ class NativeReleaseExecutor {
       return await this.#activate({ payload, verified, previous, attempt, releasePath, authorization });
     } catch (error) {
       if (error?.simulatedPowerLoss === true) throw error;
+      this.#discardPartialRelease();
       if (!attemptId || !payload) {
         this.#saveState({ phase: "failed", lastAttempt: { attemptId: null, releaseId: null, phase: "failed", result: error.code || "UPDATE_FAILED", updatedAt: new Date(this.now()).toISOString() } });
       } else {
@@ -938,7 +965,8 @@ class NativeReleaseExecutor {
       }
       return { ok: false, code: error.code || "UPDATE_FAILED", status: this.status() };
     } finally {
-      if (stagePath) fs.rmSync(stagePath, { recursive: true, force: true });
+      // A stage may already be sealed read-only; a failure to remove it must not replace the real error.
+      if (stagePath) { try { this.#unseal(stagePath); fs.rmSync(stagePath, { recursive: true, force: true }); } catch {} }
       if (releaseLock) releaseLock();
       this.busy = false;
     }
@@ -952,6 +980,19 @@ class NativeReleaseExecutor {
       const plan = planRetention({ releaseRoot: this.releaseRoot, keep: [] });
       applyRetention({ remove: plan.remove.filter((entry) => (entry.kind === "release" && entry.name === releaseId) || entry.kind === "stage") });
     } catch {}
+  }
+
+  /** A release whose runtime never finished provisioning is not installable: remove it. */
+  #discardPartialRelease() {
+    const id = this.state.provisioningReleaseId;
+    if (!id) return;
+    const linked = (() => { try { return path.basename(this.#activeTarget()?.resolved || ""); } catch { return id; } })();
+    if (RELEASE_ID.test(String(id)) || safeComponent(id)) {
+      if (id !== linked && id !== this.state.activeRelease?.releaseId && this.#isReleaseDir(id)) {
+        try { const root = path.join(this.releaseRoot, id); this.#unseal(root); fs.rmSync(root, { recursive: true, force: true }); } catch {}
+      }
+    }
+    this.#saveState({ provisioningReleaseId: null });
   }
 
   #discardStaged() {
@@ -994,6 +1035,7 @@ class NativeReleaseExecutor {
       releaseId: payload.releaseId, releaseVersion: payload.releaseVersion, manifestDigest: verified.manifestDigest,
       attemptId, reportedAttemptId: attempt.attemptId, retries: attempt.retries || 0, sequence: payload.sequence ?? null,
       expiresAt: payload.expiresAt, previousReleaseId: previousBuildId, previousReleaseVersion: this.state.activeRelease?.releaseVersion ?? null,
+      hive: hiveStateFromStore(this.dataFile),
     };
     // The Platform's activation lease (a short window from the poll that carried the approval) only guards the
     // decision to START: once the app is stopped, aborting only costs another restart cycle, and a stop can take
@@ -1061,6 +1103,7 @@ class NativeReleaseExecutor {
       this.#saveState({ phase: "health_check", lastAttempt: this.#attempt(attempt, "health_check") });
       if (!await this.#health(payload.releaseId)) throw Object.assign(new Error("The candidate failed its bounded expected-build health checks"), { code: "CANDIDATE_HEALTH_FAILED" });
       if (!await this.#probation(payload.releaseId, attempt)) throw Object.assign(new Error("The candidate was unstable during probation"), { code: "CANDIDATE_PROBATION_FAILED" });
+      if (!await this.#hiveReady(payload.releaseId, intent.hive)) throw Object.assign(new Error("Hive did not become ready on the candidate"), { code: "HIVE_READINESS_FAILED" });
       this.#commitActivation(intent, { previousTarget: previous, attempt, result: "activated" });
       return { ok: true, idempotent: false, status: this.status() };
     } catch (error) {
@@ -1181,6 +1224,7 @@ class NativeReleaseExecutor {
     if (["downloading", "verifying"].includes(phase)) {
       const plan = planRetention({ releaseRoot: this.releaseRoot, keepAllReleases: true });
       applyRetention({ remove: plan.remove.filter((entry) => entry.kind === "stage") });
+      this.#discardPartialRelease();
       this.#interrupted("failed", "interrupted_before_activation");
       return { ok: true, recovered: true };
     }
@@ -1215,7 +1259,7 @@ class NativeReleaseExecutor {
         if (phase !== "rolling_back") {
           // Crash after the switch but before success was recorded: judge the candidate on evidence.
           await this.startService();
-          if (await this.#health(intent.releaseId) && await this.#probation(intent.releaseId, attempt)) {
+          if (await this.#health(intent.releaseId) && await this.#probation(intent.releaseId, attempt) && await this.#hiveReady(intent.releaseId, intent.hive)) {
             this.#commitActivation(intent, { previousTarget: previous, attempt, result: "activated_after_interruption" });
             return { ok: true, recovered: true };
           }

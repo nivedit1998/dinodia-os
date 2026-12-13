@@ -16,5 +16,6 @@ git -C "$src" checkout --quiet "$commit"
 [[ "$(git -C "$src" rev-parse HEAD)" == "$commit" ]]
 docker run --rm --platform linux/arm64 -v "$src:/work" -w /work -e npm_config_audit=false -e npm_config_fund=false -e npm_config_update_notifier=false \
   node:20-bookworm npm ci --omit=dev --ignore-scripts 2>&1 | tail -5
+node "$src/scripts/hive-wheelhouse.js" "$src"
 node "$repo/scripts/ota-release.js" prepare --source "$src" --out "$out/release" --version "$version" --sequence "$sequence" \
   --source-commit "$commit" --predecessor-min "$pmin" --predecessor-max "$pmax" --execute

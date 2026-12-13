@@ -98,6 +98,15 @@ function bearerToken(req) {
   return match ? match[1].trim() : String(req.headers["x-dinodia-token"] || "").trim();
 }
 
+/** Fresh evidence for the updater: the adapter process runs, and whether Hive was polled by THIS process. */
+function hiveRuntimeEvidence(status, config, now = Date.now(), uptimeSeconds = process.uptime()) {
+  const polled = Date.parse(status.lastSuccessfulPollAt || "");
+  return {
+    runtimeReady: status.runtime?.worker === "running" && Boolean(config.hivePythonPath),
+    polledSinceStart: Number.isFinite(polled) && polled >= now - uptimeSeconds * 1000,
+  };
+}
+
 function isHiveCredentialTransportAllowed(req, { nodeEnv = "development", allowInsecure = false, configuredHostname = "", allowLoopback = true } = {}) {
   if (allowInsecure || nodeEnv !== "production") return true;
   const origin = String(req?.headers?.origin || "").trim();
@@ -4824,8 +4833,11 @@ function nativeDeviceView(principal, device) {
     const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     if (url.pathname === "/api/health" && req.method === "GET") {
       const memory = process.memoryUsage();
+      // A configured Hive Hub without its Python runtime is not healthy. This also makes an older updater,
+      // which cannot provision the runtime, roll such a release back.
+      const hiveRuntimeMissing = hive.status().configured && runtimeConfig.hiveEnabled && !fs.existsSync(runtimeConfig.hivePythonPath);
       return json(res, 200, {
-        ok: true,
+        ok: !hiveRuntimeMissing,
         mode: "native-v2",
         buildId: runtimeConfig.buildId || undefined,
         version: VERSION,
@@ -4841,7 +4853,7 @@ function nativeDeviceView(principal, device) {
         integrations: {
           mqtt: { configured: Boolean(mqtt.status().configured), connected: Boolean(mqtt.status().connected) },
           matter: { configured: Boolean(matter.status().configured), connected: Boolean(matter.status().connected) },
-          hive: { configured: Boolean(hive.status().configured), status: String(hive.status().status || "disabled") },
+          hive: { configured: Boolean(hive.status().configured), status: String(hive.status().status || "disabled"), ...hiveRuntimeEvidence(hive.status(), runtimeConfig) },
           googleNest: { configured: Boolean(googleNest.status().configured), status: String(googleNest.status().status || "disabled") },
         },
       });

@@ -9,3 +9,4 @@ backups/
 logs/
 npm-debug.log*
 *.log
+hive-wheelhouse/
