@@ -70,6 +70,8 @@
     $("area").replaceChildren(new Option("No current Area access", ""));
     $("device-result").hidden = true; $("candidates").hidden = true; $("existing-devices").hidden = true; $("completed-devices").hidden = true;
     $("matter-entry").hidden = true; $("matter-entry-row").hidden = true;
+    $("matter-photo").value = "";
+    setText($("matter-photo-status"), "");
     $("candidate-list").replaceChildren(); $("existing-device-list").replaceChildren(); $("completed-device-list").replaceChildren();
     for (const id of ["label", "name", "matter-payload", "selected-controls"]) if ($(id)) $(id).value = "";
     $("status").textContent = "No protected installation scope is retained in this window.";
@@ -169,6 +171,12 @@
     if (session.status === "completed_cleanup_pending") return "The device was recorded. The hub is still tidying up; this takes a moment.";
     if (session.status === "cancelled") return "Search stopped. Press a search button to start again.";
     if (session.status === "expired") return "The search timed out. Press a search button to try again.";
+    if (session.protocol === "matter") {
+      if (session.status === "awaiting_payload") return "Ready to read the device’s Matter QR code.";
+      if (session.status === "commissioning") return "Connecting the device to the Hub. Keep it powered and in commissioning mode.";
+      if (session.status === "failed") return "Matter setup did not finish. Check the device is in commissioning mode and connected to the right Wi-Fi or Thread network, then start a new attempt.";
+      if (session.status === "interrupted") return "Matter setup was interrupted. Cancel this attempt before starting again.";
+    }
     if (session.status === "failed") return "That did not work. Press a search button to try again.";
     if (session.operationKind === "PAIR_NEW" && session.status === "searching" && found && state.selected) return "Found your device. Now choose its room and name.";
     if (session.operationKind === "PAIR_NEW" && session.status === "searching") {
@@ -179,7 +187,10 @@
     return `${session.protocol.toUpperCase()} · ${sessionState} · updated ${new Date(session.updatedAt).toLocaleTimeString()}`;
   }
   function setBusy(value) { state.busy = value; updateButtons(); }
-  function canStart(protocol) { const entry = state.context?.protocols?.[protocol]; return state.authorityVerified && state.context?.protocols?.registrationEnabled === true && entry?.enabled === true && entry?.adapterReady === true && (!state.session || terminal.has(state.session.status)); }
+  function canStart(protocol) { if (protocol === "matter" && location.protocol !== "https:") return false; const entry = state.context?.protocols?.[protocol]; return state.authorityVerified && state.context?.protocols?.registrationEnabled === true && entry?.enabled === true && entry?.adapterReady === true && (!state.session || terminal.has(state.session.status)); }
+  function canEnterMatterCode() {
+    return location.protocol === "https:" && state.authorityVerified && state.session?.protocol === "matter" && state.session.status === "awaiting_payload";
+  }
   function updateButtons() {
     const authorized = state.authorityVerified && Boolean(state.context);
     $("start-zigbee").disabled = state.busy || !canStart("zigbee");
@@ -187,7 +198,9 @@
     $("refresh").disabled = state.busy;
     $("refresh-existing").disabled = state.busy || !authorized;
     $("cancel").disabled = state.busy || !authorized || !state.session || ["completed", "cancelled", "expired", "failed"].includes(state.session.status);
-    for (const id of ["submit-matter", "select", "install", "view-only", "retain-unsupported", "remove", "add-next", "finish-installation", "change-details"]) setDisabled($(id), state.busy || !authorized);
+    setDisabled($("submit-matter"), state.busy || !canEnterMatterCode());
+    setDisabled($("matter-photo"), state.busy || !canEnterMatterCode());
+    for (const id of ["select", "install", "view-only", "retain-unsupported", "remove", "add-next", "finish-installation", "change-details"]) setDisabled($(id), state.busy || !authorized);
     setDisabled($("end-session"), state.busy);
     // The details are locked once checked (so what you confirm is what is added) and open again with "Change name or room".
     // They never switch off during a refresh, so typing is never interrupted.
@@ -279,8 +292,14 @@
       ? `join window closed · ${(session.candidates || []).length ? "review discovered device" : "checking devices already joining"}`
       : session.status.replaceAll("_", " ");
     setText($("status"), describeStatus(session, sessionState));
-    $("matter-entry").hidden = session.protocol !== "matter" || !["awaiting_payload", "interrupted"].includes(session.status);
+    $("zigbee-steps").hidden = session.protocol === "matter" && !terminal.has(session.status);
+    $("matter-entry").hidden = session.protocol !== "matter" || session.status !== "awaiting_payload";
     $("matter-entry-row").hidden = $("matter-entry").hidden;
+    if ($("matter-entry").hidden) {
+      $("matter-payload").value = "";
+      $("matter-photo").value = "";
+      setText($("matter-photo-status"), "");
+    }
     // Preserve an in-progress review of a newly discovered candidate across
     // status polls. The selection is only a local review draft until the
     // separate server-side "Review this device" action succeeds.
@@ -459,6 +478,7 @@
       const title = protocol === "zigbee" ? "Zigbee coordinator" : "Matter controller";
       const reason = state.context.protocols?.registrationEnabled !== true ? "Permanent-device registration is held by the current staff maintenance policy. No pairing or adoption action is available."
         : !entry?.enabled ? `${title} commissioning is held by this hub's operational configuration.`
+        : protocol === "matter" && location.protocol !== "https:" ? "Matter setup needs the secure Dinodia OS address. Reopen the assigned work using secure access."
         : !entry?.adapterReady ? entry?.readinessMessage || `The ${title.toLowerCase()} is not ready; no commissioning action can start.`
           : protocol === "matter" ? (entry.readinessMessage || `${title} is connected.`)
             : `${title} is ready for a user-started device search/setup.`;
@@ -557,14 +577,57 @@
     if (window.opener && !window.opener.closed) { window.close(); return; }
     location.replace("/support-access");
   });
+  $("matter-photo").addEventListener("change", async () => {
+    const file = $("matter-photo").files?.[0];
+    $("matter-photo").value = "";
+    if (!file || state.busy || !canEnterMatterCode()) return;
+    const sessionId = state.session.sessionId;
+    const status = $("matter-photo-status");
+    $("matter-payload").value = "";
+    if (file.size > 20 * 1024 * 1024 || typeof window.jsQR !== "function" || typeof window.createImageBitmap !== "function") {
+      setText(status, "Try a smaller JPEG or PNG, or paste the Matter QR text below.");
+      return;
+    }
+    let image;
+    setBusy(true);
+    setText(status, "Reading the QR code…");
+    try {
+      image = await window.createImageBitmap(file);
+      const ratio = Math.min(1, 1600 / Math.max(image.width, image.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(image.width * ratio));
+      canvas.height = Math.max(1, Math.round(image.height * ratio));
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const data = context.getImageData(0, 0, canvas.width, canvas.height);
+      const code = window.jsQR(data.data, data.width, data.height)?.data;
+      if (!canEnterMatterCode() || state.session.sessionId !== sessionId) return;
+      if (typeof code !== "string" || code.length < 20 || code.length > 255 || !/^MT:[0-9A-Z.*-]+$/i.test(code)) {
+        setText(status, "No Matter QR was found. Take a closer photo of the Matter logo and code, or paste the QR text.");
+        return;
+      }
+      $("matter-payload").value = code;
+      setText(status, "Matter QR found. Select Connect device when you’re ready.");
+    } catch {
+      if (canEnterMatterCode() && state.session.sessionId === sessionId) setText(status, "This photo could not be read. Try a clear JPEG or PNG.");
+    } finally {
+      image?.close();
+      setBusy(false);
+    }
+  });
   $("submit-matter").addEventListener("click", async () => {
     if (location.protocol !== "https:") { showError(new Error("Matter setup codes are accepted only through the verified secure Dinodia OS address. Reopen this assigned work using secure access.")); return; }
-    if (!state.authorityVerified || !state.session) return;
+    if (state.busy || !canEnterMatterCode()) return;
+    const setupPayload = $("matter-payload").value.trim();
+    if (setupPayload.length < 20 || setupPayload.length > 255 || !/^MT:[0-9A-Z.*-]+$/i.test(setupPayload)) { showError(new Error("Scan the Matter QR or paste its text beginning with MT:.")); return; }
     setBusy(true); clearError();
     try {
-      const session = await post(`/_dinodia/installer/commissioning/sessions/${encodeURIComponent(state.session.sessionId)}/matter-payload`, { schemaVersion: "dinodia.v1", setupPayload: $("matter-payload").value });
+      const session = await post(`/_dinodia/installer/commissioning/sessions/${encodeURIComponent(state.session.sessionId)}/matter-payload`, { schemaVersion: "dinodia.v1", setupPayload });
       $("matter-payload").value = ""; render(session);
-    } catch (error) { $("matter-payload").value = ""; showError(error); }
+    } catch (error) {
+      if (!error.statusCode || error.statusCode >= 500 || error.statusCode === 409) await refresh().catch(() => {});
+      showError(error);
+    }
     finally { setBusy(false); updateButtons(); }
   });
   $("end-session").addEventListener("click", async () => {

@@ -4350,7 +4350,7 @@ function nativeDeviceView(principal, device) {
         const threadUrl = runtimeConfig.otbrUrl || (threadSettings.rcpDevice || runtimeConfig.threadRcpDevice ? "http://127.0.0.1:8081" : "");
         const threadNetwork = await fetchOtbr(threadUrl ? `${threadUrl.replace(/\/$/, "")}/node` : "");
         const threadReady = Boolean(threadSettings.configured && threadRuntimeState.running === true
-          && threadNetwork.reachable === true && ["leader", "router", "child", "detached"].includes(String(threadNetwork.state)));
+          && threadNetwork.reachable === true && ["leader", "router", "child"].includes(String(threadNetwork.state)));
         return json(res, 200, { schemaVersion: "dinodia.v1", requestId: actor.requestId, workflowId: actor.workItemId,
           sessionExpiresAt: new Date(principal.operatorExpiresAt).toISOString(),
           serverNow: new Date(operatorNow()).toISOString(),
@@ -4411,9 +4411,10 @@ function nativeDeviceView(principal, device) {
     const transport = operatorRequestTransportAllowed(req);
     if (!transport) return text(res, 404, "Not found");
     if (req.method !== "GET") return text(res, 405, "Method not allowed");
-    const asset = req.url?.split("?")[0] === "/permanent-installation.js";
-    if (asset) {
-      const filePath = path.resolve(runtimeConfig.staticDir, "permanent-installation.js");
+    const pathname = req.url?.split("?")[0];
+    const decoder = pathname === "/permanent-installation-qr.js";
+    if (pathname === "/permanent-installation.js" || decoder) {
+      const filePath = decoder ? require.resolve("jsqr") : path.resolve(runtimeConfig.staticDir, "permanent-installation.js");
       const content = await fs.promises.readFile(filePath, "utf8").catch(() => null);
       if (content === null) return text(res, 404, "Not found");
       setupHeaders(res);
@@ -4424,11 +4425,11 @@ function nativeDeviceView(principal, device) {
     try { principal = await currentPermanentInstallationPrincipal(req); }
     catch { return text(res, 503, "Assigned-work authority is temporarily unavailable. Keep this window open and try again shortly."); }
     if (!principal) return text(res, 401, "This assigned installation session expired or was revoked. Reopen the assigned work from Company Portal.");
-    const filePath = path.resolve(runtimeConfig.staticDir, asset ? "permanent-installation.js" : "permanent-installation.html");
+    const filePath = path.resolve(runtimeConfig.staticDir, "permanent-installation.html");
     const content = await fs.promises.readFile(filePath, "utf8").catch(() => null);
     if (content === null) return text(res, 404, "Not found");
     setupHeaders(res);
-    res.writeHead(200, { "content-type": asset ? "application/javascript; charset=utf-8" : "text/html; charset=utf-8", "cache-control": "no-store, private", "content-security-policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" });
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store, private", "content-security-policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" });
     return res.end(content);
   }
 
@@ -4935,7 +4936,7 @@ function nativeDeviceView(principal, device) {
       return handleDashboardRequest(req, res, new URL("/", `http://${req.headers.host || "localhost"}`));
     }
     if (url.pathname === runtimeConfig.googleNestCallbackPath) return handleGoogleNestCallback(req, res, url);
-    if (url.pathname === "/permanent-installation" || url.pathname === "/permanent-installation.js") return handlePermanentInstallationPage(req, res);
+    if (url.pathname === "/permanent-installation" || url.pathname === "/permanent-installation.js" || url.pathname === "/permanent-installation-qr.js") return handlePermanentInstallationPage(req, res);
     if (url.pathname === "/_dinodia/installer/commissioning" || url.pathname.startsWith("/_dinodia/installer/commissioning/")) return handlePermanentInstallationCommissioning(req, res, url);
     if (url.pathname === "/support-access") return handleRemoteSupportPage(req, res);
     if (url.pathname === "/_dinodia/setup/support-access") return handleSupportAccessRequest(req, res);
@@ -5023,7 +5024,7 @@ function nativeDeviceView(principal, device) {
       || pathname === "/_dinodia/setup/status" && req.method === "GET"
       || ["/_dinodia/setup/operator-attempt", "/_dinodia/setup/pairing", "/_dinodia/setup/support-access", "/_dinodia/setup/operator-session"].includes(pathname)
         && (req.method === "POST" || pathname === "/_dinodia/setup/pairing" && req.method === "DELETE");
-    const staticRoute = req.method === "GET" && (["/", "/index.html", "/styles.css", "/app.js", "/support-access", "/permanent-installation", "/permanent-installation.js"].includes(pathname)
+    const staticRoute = req.method === "GET" && (["/", "/index.html", "/styles.css", "/app.js", "/support-access", "/permanent-installation", "/permanent-installation.js", "/permanent-installation-qr.js"].includes(pathname)
       || /^\/js\/[A-Za-z0-9._/-]+$/.test(pathname) && !pathname.split("/").includes(".."));
     const installerReadRoutes = new Set([
       "/api/status", "/api/devices", "/api/automations", "/api/areas", "/api/labels",

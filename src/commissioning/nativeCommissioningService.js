@@ -854,12 +854,14 @@ class NativeCommissioningService {
       try { decoded = QrPairingCodeCodec.decode(encoded, true); } catch { fail(SAFE_ERROR.invalid, 400, "This QR code is not a valid Matter commissioning code"); }
       if (!Array.isArray(decoded) || decoded.length !== 1 || !isValidPasscode(Number(decoded[0]?.passcode))
         || !Number.isInteger(Number(decoded[0]?.discriminator)) || Number(decoded[0].discriminator) < 0 || Number(decoded[0].discriminator) > 4095) fail(SAFE_ERROR.invalid, 400, "This QR code does not contain one supported Matter setup payload");
+      // A lost Platform acknowledgement must leave the local session able to
+      // retry without retaining the code or pretending that the radio started.
+      await this.platform("transition", session, { status: "ADVERTISING" });
+      await this.save(session);
       await this.vault.set(`commissioning.matter.${session.sessionId}`, encoded);
       session.matterPayloadSubmittedAt = new Date(this.clock()).toISOString();
       session.radioOperationInFlight = true;
       session.status = "commissioning"; this.append(session, "matter_payload_accepted"); await this.save(session);
-      await this.platform("transition", session, { status: "ADVERTISING" });
-      await this.save(session);
       this.runMatterCommissioning(session.sessionId).catch(() => {});
       return this.publicStatus(session);
     });

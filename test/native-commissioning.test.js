@@ -745,6 +745,68 @@ test("Matter setup payload accepts one standards-valid bounded code and never re
   assert.equal(f.platformRequests.filter((row) => row.action === "transition").length, 1);
 });
 
+test("Matter setup can retry a lost Platform acknowledgement without starting the radio twice", async (t) => {
+  const f = fixture(); t.after(f.close);
+  const created = await f.service.start(f.principal, { protocol: "matter" }, "commission-matter-ack-retry-01");
+  const code = QrPairingCodeCodec.encode([{ version: 0, vendorId: 0, productId: 0, flowType: 0,
+    discoveryCapabilities: 2, discriminator: 3840, passcode: 20202021 }]);
+  const request = f.service.pairing.requestWithHubIdentity;
+  let lost = false;
+  f.service.pairing.requestWithHubIdentity = async (path, body) => {
+    const result = await request(path, body);
+    if (body.status === "ADVERTISING" && !lost) {
+      lost = true;
+      throw new Error("synthetic lost acknowledgement");
+    }
+    return result;
+  };
+  let starts = 0;
+  f.service.runMatterCommissioning = async () => { starts++; };
+  await assert.rejects(f.service.matterPayload(created.sessionId, f.principal, code));
+  assert.equal(f.service.sessions()[created.sessionId].status, "awaiting_payload");
+  assert.equal(f.vaultValues.size, 0);
+  assert.equal(starts, 0);
+  const result = await f.service.matterPayload(created.sessionId, f.principal, code);
+  assert.equal(result.status, "commissioning");
+  assert.equal(starts, 1);
+  await assert.rejects(f.service.matterPayload(created.sessionId, f.principal, code));
+  assert.equal(starts, 1);
+});
+
+test("assigned installer can connect a simulated Matter thermostat and register it as a property boiler", async (t) => {
+  const { normalizeMatterNode } = require("../src/integrations/matter/nodeNormalizer");
+  const device = normalizeMatterNode({ node_id: 21, fabric_id: "fixture", name: "Test thermostat", available: true,
+    endpoints: { 1: { clusters: { 513: { attributes: { 0: 2150, 18: { value: 2200, writable: true, min: 500, max: 3500 }, 28: 4 } } } } } });
+  const code = QrPairingCodeCodec.encode([{ version: 0, vendorId: 0, productId: 0, flowType: 0,
+    discoveryCapabilities: 2, discriminator: 3840, passcode: 20202021 }]);
+  const f = fixture({ matterCommission: async (payload) => {
+    assert.equal(payload, code);
+    await f.store.upsertDevice(device);
+  } });
+  t.after(f.close);
+  const staff = { principalType: "operator", scope: ["os:permanent-installation"], sub: uuid(), sid: uuid(), jti: uuid(),
+    handoffId: uuid(), homeId: f.homeId, workflow: uuid(), requestId: uuid(), employeeSessionId: uuid(), workRevision: 4,
+    hubId: "DIN-HUB-1", verifiedHubInstallationId: f.hubInstallId, areaIds: [f.areaId], areaOptions: [{ id: f.areaId, name: "Living Room" }], identityGeneration: 7 };
+  const session = await f.service.start(staff, { protocol: "matter" }, "assigned-matter-boiler-0001");
+  const run = f.service.runMatterCommissioning.bind(f.service);
+  let completion;
+  f.service.runMatterCommissioning = (sessionId) => (completion = run(sessionId));
+  await f.service.matterPayload(session.sessionId, staff, code);
+  await completion;
+  const discovered = await f.service.status(session.sessionId, staff);
+  assert.equal(discovered.candidates.length, 1);
+  assert.equal(f.radioEffects.matterCommission, 1);
+  await f.service.select(session.sessionId, staff, { schemaVersion: "dinodia.v1", expectedRevision: discovered.revision,
+    candidateRef: discovered.candidates[0].candidateRef, areaId: f.areaId, name: "Test boiler", customerLabel: "Boiler", analyticsCategory: "BOILER" });
+  const registered = await f.service.complete(session.sessionId, staff, "install");
+  assert.equal(registered.status, "completed");
+  const policy = f.store.getPlatform().devicePolicies[device.id];
+  assert.equal(policy.managementClass, "PROPERTY_DEVICE");
+  assert.equal(policy.analyticsCategory, "BOILER");
+  assert.equal(f.store.getDevice(device.id).areaId, "os-area-1");
+  assert.equal(f.vaultValues.size, 0);
+});
+
 test("malformed and over-limit Matter setup payloads have no vault, session or Platform effects", async (t) => {
   const f = fixture(); t.after(f.close);
   const created = await f.service.start(f.principal, { protocol: "matter" }, "commission-matter-invalid-0001");

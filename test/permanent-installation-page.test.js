@@ -20,7 +20,7 @@ class Element {
   add(child) { this.children.push(child); }
 }
 
-function harness({ context, devicesStatus = 200, devices = [], session = null, holdDeviceList = false, seededStorage = {}, secureContext = true, requestHandler = null } = {}) {
+function harness({ context, devicesStatus = 200, devices = [], session = null, holdDeviceList = false, seededStorage = {}, secureContext = true, requestHandler = null, photoPixels = null } = {}) {
   let currentDevicesStatus = devicesStatus;
   const elements = new Map([...markup.matchAll(/\bid="([^"]+)"/g)].map(([, id]) => [id, new Element(id)]));
   const storage = new Map();
@@ -40,7 +40,8 @@ function harness({ context, devicesStatus = 200, devices = [], session = null, h
   const document = {
     cookie: "dinodia_setup_csrf=test-csrf",
     getElementById: (id) => elements.get(id) || null,
-    createElement: () => new Element(),
+    createElement: (tag) => tag === "canvas" && photoPixels
+      ? { getContext: () => ({ drawImage() {}, getImageData: () => photoPixels }) } : new Element(),
     querySelectorAll: (selector) => {
       if (!["[data-review-candidate]", "[data-review-existing]"].includes(selector)) return [];
       const matches = [];
@@ -88,7 +89,9 @@ function harness({ context, devicesStatus = 200, devices = [], session = null, h
     clearInterval: (timer) => timers.delete(timer),
     setTimeout: (fn, delay) => { const timer = { fn, delay }; timers.add(timer); return timer; },
     clearTimeout: (timer) => timers.delete(timer),
-    window: { opener: null, confirm: () => false, performance },
+    window: { opener: null, confirm: () => false, performance,
+      jsQR: require("jsqr"), createImageBitmap: async () => ({ width: photoPixels.width, height: photoPixels.height, close() {} }),
+    },
     location: { protocol: "https:", pathname: "/_dinodia/operator/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/installation", replace() {} },
     URL, Date, Set, Map, Error, console,
   };
@@ -482,4 +485,40 @@ test("cancelled Matter session hides the setup-code controls in the rendered pro
   assert.equal(page.elements.get("matter-entry-row").hidden, true);
   assert.match(markup, /\.row\[hidden\]\s*\{\s*display:\s*none\s*;?\s*\}/,
     "the component's flex display rule must not override the browser hidden attribute");
+});
+
+test("a real Matter QR from a photo stays local until the installer confirms", async () => {
+  const payload = "MT:Y.K9042C00KA0648G00";
+  const { modules } = require("qrcode").create(payload);
+  const scale = 8;
+  const width = (modules.size + 8) * scale;
+  const data = new Uint8ClampedArray(width * width * 4).fill(255);
+  for (let y = 0; y < modules.size * scale; y++) {
+    for (let x = 0; x < modules.size * scale; x++) {
+      if (!modules.get(Math.floor(y / scale), Math.floor(x / scale))) continue;
+      const pixel = ((y + 4 * scale) * width + x + 4 * scale) * 4;
+      data.fill(0, pixel, pixel + 3);
+    }
+  }
+  const sessionId = "55555555-5555-4555-8555-555555555555";
+  const session = { sessionId, protocol: "matter", operationKind: "PAIR_NEW", status: "awaiting_payload",
+    revision: 1, updatedAt: new Date().toISOString(), candidates: [] };
+  const context = validContext();
+  context.protocols.matter = { enabled: true, adapterReady: true };
+  const page = harness({ context, session, photoPixels: { data, width, height: width },
+    seededStorage: { [`dinodia-installation:${context.requestId}:session`]: sessionId },
+    requestHandler: (url) => url.endsWith("/matter-payload")
+      ? response(200, { ...session, status: "commissioning", revision: 2 }) : undefined });
+  await page.flush();
+  const photo = page.elements.get("matter-photo");
+  photo.files = [{ size: 1024 }];
+  await photo.listeners.get("change")();
+  assert.equal(page.elements.get("matter-payload").value, payload);
+  assert.equal(page.requests.filter(({ options }) => options.method === "POST").length, 0);
+  const submit = page.elements.get("submit-matter").listeners.get("click");
+  await Promise.all([submit(), submit()]);
+  const submissions = page.requests.filter(({ url }) => url.endsWith("/matter-payload"));
+  assert.equal(submissions.length, 1);
+  assert.deepEqual(JSON.parse(submissions[0].options.body), { schemaVersion: "dinodia.v1", setupPayload: payload });
+  assert.equal(page.elements.get("matter-payload").value, "");
 });

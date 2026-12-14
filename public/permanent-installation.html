@@ -135,22 +135,29 @@
 
     <section id="protocol-card" class="install-card" aria-labelledby="protocol-heading">
       <h2 id="protocol-heading">What are you adding?</h2>
-      <p class="muted small">Lights, switches, plugs and radiator valves are usually Zigbee. Choose one, then follow the three steps.</p>
+      <p class="muted small">Choose the protocol on the device or its packaging. For Matter, have its setup QR code ready.</p>
       <div class="start-tiles">
         <button id="start-zigbee" class="primary" type="button" disabled><span>Search for a Zigbee device</span><small>Lights, switches, plugs, radiators</small></button>
-        <button id="start-matter" type="button" disabled><span>Set up a Matter device</span><small>Needs the device’s setup code</small></button>
+        <button id="start-matter" type="button" disabled><span>Set up a Matter device</span><small>Scan its setup QR code</small></button>
       </div>
-      <ol class="how-to">
+      <ol id="zigbee-steps" class="how-to" aria-label="Zigbee setup steps">
         <li><span><strong>Press the search button above.</strong> The hub starts listening for new devices.</span></li>
         <li><span><strong>Put the device in pairing mode.</strong> Usually hold its button for about 5 seconds until its light blinks.</span></li>
         <li><span><strong>Wait a few seconds.</strong> The device appears here by itself. You do not need to refresh.</span></li>
       </ol>
       <p id="zigbee-readiness" role="status"></p>
       <p id="matter-readiness" role="status"></p>
-      <label id="matter-entry" hidden for="matter-payload" class="small"><strong>Matter setup code</strong> (sent only over the secure Dinodia OS connection)</label>
+      <div id="matter-entry" hidden>
+        <p class="small">Put the device in commissioning mode, then take a clear photo of its Matter QR code or choose a saved photo. You can also paste the QR text starting with MT:.</p>
+        <div class="field"><label for="matter-photo">Scan a Matter QR from a photo</label>
+          <input id="matter-photo" type="file" accept="image/*" capture="environment">
+          <p id="matter-photo-status" class="hint" role="status"></p>
+        </div>
+        <label for="matter-payload" class="small"><strong>Matter QR text</strong> (sent only over the secure Dinodia OS connection)</label>
+      </div>
       <div id="matter-entry-row" class="row" hidden>
-        <input id="matter-payload" type="password" autocomplete="off" spellcheck="false" maxlength="512" placeholder="Matter setup code">
-        <button id="submit-matter" class="primary" type="button">Submit code securely</button>
+        <input id="matter-payload" type="password" autocomplete="off" spellcheck="false" maxlength="255" placeholder="MT:…">
+        <button id="submit-matter" class="primary" type="button">Connect device</button>
       </div>
       <div class="row"><button id="cancel" class="quiet" type="button" disabled>Stop searching</button><button id="refresh" class="quiet" type="button">Check again</button></div>
     </section>
@@ -205,6 +212,7 @@
       <p class="hint">This page is limited to the assigned installation, its hub and its rooms. It does not give homeowner or tenant ownership.</p>
     </footer>
   </main>
+  <script src="/permanent-installation-qr.js" defer></script>
   <script src="/permanent-installation.js" defer></script>
 </body>
 </html>
