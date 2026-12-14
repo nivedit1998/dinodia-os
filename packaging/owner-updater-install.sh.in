@@ -5,6 +5,7 @@
 # The app itself moves to 2.0.12 afterwards, by a signed OTA wave.
 #
 # NOT YET APPROVED. Run only after Codex's review and the owner's go-ahead, with no update wave live.
+# One maintenance action at a time: do not run a manual app install (install-pi.sh) alongside this.
 #
 # Supported starting points, and no others:
 #   app 2.0.9  (native-v2-5d5bc714157b247a57cfe0eb) with root updater native-v2-5d5bc714157b247a57cfe0eb
@@ -60,6 +61,10 @@ trusted=$(node -e 'const c=require("node:crypto");const p=JSON.parse(require("no
   || refuse "signed updates are not provisioned on this Hub"
 [[ $trusted == "$TRUST_KEY_SHA" ]] || refuse "the Hub trusts a different release key"
 [[ -f $STORE && ! -L $STORE ]] || refuse "the household Store was not found"
+# A wave replaces only the app. If the running app differs from this release in host-managed files (for
+# example a stray "._" file left by a Mac copy), the updater would refuse the wave: find out now.
+host_scope() { node -e 'process.stdout.write(require(process.argv[1]).hostScopeDigest(process.argv[2]))' "$scratch/source/src/updater/service.js" "$1"; }
+[[ $(host_scope /opt/dinodia-os) == "$(host_scope "$scratch/source")" ]] || refuse "the running app differs from this release in host-managed files, so a wave would be refused"
 
 status() {
   node -e 'const n=require("node:net");let b="";const s=n.createConnection(process.argv[1]);s.setTimeout(5000,()=>process.exit(1));s.on("error",()=>process.exit(1));s.on("connect",()=>s.write(JSON.stringify({operation:"status"})+"\n"));s.on("data",c=>{b+=c;const i=b.indexOf("\n");if(i<0)return;const r=JSON.parse(b.slice(0,i));if(!r.ok)process.exit(1);const t=r.status;process.stdout.write(JSON.stringify({trustState:t.trustState,releaseId:t.updater&&t.updater.releaseId,phase:t.phase,busy:t.busy,manualRecovery:t.manualRecovery,activeReleaseVersion:t.activeReleaseVersion})+"\n");s.destroy()})' "$SOCK"

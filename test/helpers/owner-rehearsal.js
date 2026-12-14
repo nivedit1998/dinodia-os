@@ -1,15 +1,20 @@
 "use strict";
 // Runs INSIDE a throwaway systemd container named din-home-001. Real 2.0.9 updater and app under real
 // systemd, provisioned disposable trust, the unedited owner script, and the exact 2.0.12 artifact.
-//   usage: node owner-rehearsal.js <wrapper|compat> <209|2011> [hive]
+//   usage: node owner-rehearsal.js <mode> <209|2011>
+// Modes: wrapper (owner script, then apply); compat / compat-hive (the older 2.0.9 updater applies);
+// new-hive-ok / new-hive-loss / abi / abi-hive (the new updater, after the owner script).
+// The container has no network. Household data, Hive and the release signer are all synthetic.
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const net = require("node:net");
+const os = require("node:os");
 const path = require("node:path");
 const { execFileSync, spawnSync, spawn } = require("node:child_process");
 
-const [mode, from, hive] = process.argv.slice(2);
+const [mode, from] = process.argv.slice(2);
+const VAULT_KEY = "integration:hive:account:v1";
 const index = mode ? JSON.parse(fs.readFileSync("/srv/work/index.json", "utf8")) : { releases: {} };
 const R = index.releases;
 const UPDATER = "/usr/lib/dinodia-os-updater";
@@ -44,6 +49,22 @@ async function healthy() {
   for (let i = 0; i < 120; i += 1) { const h = await health(); if (h?.ok === true) return h; await sleep(500); }
   throw new Error(`the Hub did not become healthy: ${JSON.stringify(await health())}\n${sh("journalctl", ["-u", "dinodia-os.service", "-n", "30", "--no-pager"])}`);
 }
+// What is running right now: the selected release, what health says, and which runtime the Hive worker uses.
+const trace = [];
+function hiveWorkers() {
+  return fs.readdirSync("/proc").filter((pid) => /^\d+$/.test(pid)).map((pid) => {
+    try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0"); } catch { return []; }
+  }).filter((argv) => argv[0]?.includes(".venv-hive") && argv[1]?.endsWith("hive_worker.py")).map((argv) => argv[0]);
+}
+const short = (id) => Object.keys(R).find((name) => R[name].releaseId === id) || id;
+async function observe() {
+  const h = await health();
+  const worker = hiveWorkers()[0];
+  const seen = `selected=${short(activeBuild())} health=${h ? `${h.ok ? "ok" : "not-ok"}:${short(h.buildId)}` : "down"}${worker ? ` worker=${short(worker.split("/.venv-hive")[0].split("/").at(-1))} runtimeReady=${h?.integrations?.hive?.runtimeReady}` : ""}`;
+  if (trace.at(-1) !== seen) trace.push(seen);
+}
+const ran = (name) => trace.some((line) => line.includes(`health=ok:${name}`) || line.includes(`health=not-ok:${name}`));
+const printTrace = () => console.log(trace.map((line) => `  . ${line}`).join("\n"));
 /** Deliver a signed offer as the app does: the first delivery stages, a fresh lease then activates. */
 async function offer(name) {
   const envelope = JSON.parse(fs.readFileSync(`/srv/work/manifest-${name}.json`, "utf8"));
@@ -51,6 +72,7 @@ async function offer(name) {
   let delivered = 0;
   while (Date.now() < deadline) {
     const s = await status();
+    await observe();
     if (s && !s.busy) {
       if (s.phase === "active" && activeBuild() === R[name].releaseId) return s;
       if (["failed", "rolled_back", "manual_recovery"].includes(s.phase) && delivered) return s;
@@ -91,6 +113,9 @@ async function setup() {
   fs.writeFileSync(path.join(dir, "BUILD.json"), `${JSON.stringify({ buildId: R["209"].releaseId, packageVersion: "2.0.9", mode: "native-v2", nativeOnly: true, storeSchemaVersion: 10 })}\n`);
   fs.writeFileSync(path.join(dir, ".env"), `NODE_ENV=production\nDINODIA_PLATFORM_API_URL=https://dinodia-platform-v2.vercel.app\nDINODIA_APP_PUBLIC_KEYS=test\nDINODIA_OPERATOR_PUBLIC_KEY=test\nDINODIA_MANUFACTURING_ROOT_PUBLIC_KEYS=test\nDINODIA_DATA_DIR=/var/lib/dinodia-os\nDINODIA_BUILD_ID=${R["209"].releaseId}\n`, { mode: 0o600 });
   require("/repo/src/updater/executor").sealReleaseForRuntime(dir);
+  // The fixture must look like the Pi: no archive-tool metadata, and host-managed files equal to the candidate's.
+  const stray = fs.readdirSync(dir, { recursive: true }).filter((name) => path.basename(String(name)).startsWith("._"));
+  assert.equal(stray.length, 0, `the predecessor fixture holds macOS metadata files (repack it on Linux): ${stray.slice(0, 3).join(", ")}`);
   fs.symlinkSync(dir, "/opt/dinodia-os");
 
   const render = (name) => fs.readFileSync(path.join(dir, "systemd", name), "utf8").replaceAll("@INSTALL_USER@", "dinodia").replaceAll("@INSTALL_DIR@", "/opt/dinodia-os").replaceAll("@NODE_BIN@", "/usr/bin/node")
@@ -114,6 +139,9 @@ async function setup() {
   sh("runuser", ["-u", "dinodia", "--", "/usr/bin/node", "-e", `const { Store } = require("/opt/dinodia-os/src/store");(async () => { const s = new Store("${STORE}"); s.state.security.revokedOperatorJtis["rehearsal-revocation"] = Date.now(); await s.persist(); await s.flushPersist(); })();`]);
   sh("systemctl", ["start", "dinodia-os.service"]);
   await healthy();
+  const candidateDigest = JSON.parse(fs.readFileSync("/srv/packet/release-record.json", "utf8")).hostScopeDigest;
+  assert.equal(require("/repo/src/updater/service").hostScopeDigest(dir), candidateDigest, "the predecessor fixture differs from the candidate in host-managed files");
+  console.log(`  environment: ${os.arch()} ${fs.readFileSync("/etc/os-release", "utf8").match(/PRETTY_NAME="([^"]+)"/)[1]}, node ${process.version}, ${sh("systemctl", ["--version"]).split("\n")[0]}, ${sh("python3", ["--version"]).trim()}, network interfaces: ${Object.keys(os.networkInterfaces()).join(",")}`);
   ok("real 2.0.9 app and updater running under systemd with provisioned disposable trust");
 
   if (from === "2011") {
@@ -155,7 +183,11 @@ async function wrapper() {
   refused(owner(), /not provisioned/, "unprovisioned trust"); fs.writeFileSync("/etc/dinodia-os/updater-policy.json", policy); unchanged("unprovisioned");
   fs.appendFileSync(`${PACKET}/artifact.tar.gz`, "x");
   refused(owner(), /checksum does not match/, "tampered artifact"); fs.copyFileSync("/srv/packet/artifact.tar.gz", `${PACKET}/artifact.tar.gz`); unchanged("checksum");
-  ok("refused without changes: unsupported app, unsupported updater, a different or unprovisioned trust key, wrong checksum");
+  const stray = path.join(releaseDir(before.app), "docker", "._Dockerfile");
+  fs.chmodSync(path.dirname(stray), 0o755); fs.writeFileSync(stray, "metadata");
+  refused(owner(), /differs from this release in host-managed files/, "stray file in a host-managed folder");
+  fs.unlinkSync(stray); fs.chmodSync(path.dirname(stray), 0o555); unchanged("host scope");
+  ok("refused without changes: unsupported app, unsupported updater, a different or unprovisioned trust key, wrong checksum, altered host files");
 
   const holder = spawn("sleep", ["120"], { stdio: "ignore" });
   fs.mkdirSync("/var/lib/dinodia-os-updater/install.lock.d"); fs.writeFileSync("/var/lib/dinodia-os-updater/install.lock.d/owner", `${holder.pid}\n`);
@@ -211,38 +243,69 @@ async function wrapper() {
   ok("the new updater then applied the exact 2.0.12 artifact; the predecessor is kept and the Store data survived");
 }
 
-async function compat() {
-  const predecessor = R[from].releaseId;
-  if (hive) {
-    // A configured Hive Hub has its own runtime beside the predecessor, as the application installer built it.
-    fs.mkdirSync("/root/wheels");
-    sh("tar", ["-xzf", "/srv/work/212.tar.gz", "-C", "/root/wheels", "--wildcards", "*hive-wheelhouse*", "*requirements-hive.lock"]);
-    // The artifact stores wheels under short names; restore the real ones, as the new updater does.
-    const house = "/root/wheels/named";
-    fs.mkdirSync(house);
-    for (const wheel of require("/repo/src/updater/hiveRuntime").readWheelhouse("/root/wheels", "cp313-aarch64").wheels) fs.copyFileSync(wheel.source, `${house}/${wheel.name}`);
-    fs.chmodSync(releaseDir(predecessor), 0o755);
-    sh("python3", ["-m", "venv", `${releaseDir(predecessor)}/.venv-hive`]);
-    sh(`${releaseDir(predecessor)}/.venv-hive/bin/python`, ["-m", "pip", "install", "--no-index", "--find-links", house, "--only-binary=:all:", "--require-hashes", "-r", "/root/wheels/requirements-hive.lock"], { stdio: "pipe" });
-    sh("chmod", ["-R", "a+rX", `${releaseDir(predecessor)}/.venv-hive`]);
-    fs.chmodSync(releaseDir(predecessor), 0o555);
-    sh("systemctl", ["stop", "dinodia-os.service"]);
-    const store = JSON.parse(fs.readFileSync(STORE, "utf8"));
-    store.integrations = { ...store.integrations, hive: { ...store.integrations?.hive, configured: true } };
-    fs.writeFileSync(STORE, JSON.stringify(store));
-    sh("systemctl", ["start", "dinodia-os.service"]);
-    console.log(`  predecessor health with Hive configured: ${JSON.stringify(await healthy())}`);
+// A Hive worker that answers every request, standing in for a connected account. The real candidate worker
+// cannot reach the Hive cloud from this isolated container, so a connected Hub loses readiness on it.
+const SYNTHETIC_WORKER = `import json, sys
+for line in sys.stdin:
+    message = json.loads(line)
+    print(json.dumps({"protocolVersion": 1, "id": message["id"], "ok": True, "payload": {}}), flush=True)
+`;
+
+/** Configure Hive on the predecessor: its own runtime, as the application installer builds it, and synthetic state. */
+async function configureHive({ connected }) {
+  const predecessor = releaseDir(activeBuild());
+  fs.mkdirSync("/root/wheels/named", { recursive: true });
+  sh("tar", ["-xzf", "/srv/work/212.tar.gz", "-C", "/root/wheels", "--wildcards", "*hive-wheelhouse*", "*requirements-hive.lock"]);
+  // The artifact stores wheels under short names; restore the real ones, as the new updater does.
+  for (const wheel of require("/repo/src/updater/hiveRuntime").readWheelhouse("/root/wheels", "cp313-aarch64").wheels) fs.copyFileSync(wheel.source, `/root/wheels/named/${wheel.name}`);
+  sh("systemctl", ["stop", "dinodia-os.service"]);
+  fs.chmodSync(predecessor, 0o755);
+  sh("python3", ["-m", "venv", `${predecessor}/.venv-hive`]);
+  sh(`${predecessor}/.venv-hive/bin/python`, ["-m", "pip", "install", "--no-index", "--find-links", "/root/wheels/named", "--only-binary=:all:", "--require-hashes", "-r", "/root/wheels/requirements-hive.lock"], { stdio: "pipe" });
+  sh("chmod", ["-R", "a+rX", `${predecessor}/.venv-hive`]);
+  fs.chmodSync(predecessor, 0o555);
+  if (connected) {
+    const worker = `${predecessor}/src/integrations/hive/python/hive_worker.py`;
+    fs.chmodSync(worker, 0o644); fs.writeFileSync(worker, SYNTHETIC_WORKER); fs.chmodSync(worker, 0o444);
   }
+  sh("runuser", ["-u", "dinodia", "--", "/usr/bin/node", "-e", `const { Store } = require("/opt/dinodia-os/src/store");const { SecretVault } = require("/opt/dinodia-os/src/secretVault");(async () => {
+    await new SecretVault({ dataDir: "/var/lib/dinodia-os" }).set("${VAULT_KEY}", JSON.stringify({ schemaVersion: 1, username: "synthetic@example.invalid", password: "synthetic", tokens: {}, deviceData: [] }));
+    const s = new Store("${STORE}");
+    s.state.integrations = { ...s.state.integrations, hive: { ...s.state.integrations?.hive, configured: true, enabled: true, status: "${connected ? "connected" : "degraded"}" } };
+    await s.persist(); await s.flushPersist();
+  })();`]);
+  sh("systemctl", ["start", "dinodia-os.service"]);
+  await healthy();
+  for (let i = 0; i < 60; i += 1) { await observe(); if (hiveWorkers().length) break; await sleep(500); }
+  assert.equal(hiveWorkers()[0], `${predecessor}/.venv-hive/bin/python`, "the predecessor's worker runs from its own environment");
+  if (connected) assert.equal(JSON.parse(fs.readFileSync(STORE, "utf8")).integrations.hive.status, "connected");
+}
+
+/** After the older updater or a failed candidate: the predecessor serves again, with its own runtime. */
+async function predecessorRestored(predecessor) {
+  assert.equal(activeBuild(), predecessor);
+  assert.equal((await healthy()).buildId, predecessor);
+  for (let i = 0; i < 60 && !hiveWorkers().length; i += 1) await sleep(500);
+  assert.equal(hiveWorkers()[0], `${releaseDir(predecessor)}/.venv-hive/bin/python`, "the predecessor runs its own environment again");
+}
+
+async function compat() {
+  const hive = mode === "compat-hive";
+  const predecessor = R[from].releaseId;
+  if (hive) await configureHive({ connected: true });
+  const pid = mainPid("dinodia-os.service");
   const s = await offer("212");
   console.log(`  updater after the offer: ${JSON.stringify({ phase: s.phase, result: s.lastAttempt?.result, manualRecovery: s.manualRecovery })}`);
   assert.equal(updaterBuild(), R["209"].releaseId, "the older updater is the one under test");
   if (hive) {
-    assert.equal(activeBuild(), predecessor, "the older updater must return to the predecessor");
+    await predecessorRestored(predecessor);
+    printTrace();
     assert.equal(s.phase, "rolled_back", JSON.stringify(s));
-    await healthy();
-    assert.ok(fs.existsSync(`${releaseDir(predecessor)}/.venv-hive/bin/python`), "the predecessor's runtime is intact");
-    ok("older updater + configured Hive: 2.0.12 has no runtime, is rejected and rolled back to the working predecessor");
+    assert.notEqual(mainPid("dinodia-os.service"), pid, "the app was interrupted");
+    assert.ok(ran("212"), "the candidate really was started before the rollback");
+    ok("older updater + configured Hive: it does not refuse up front; it switches to 2.0.12, finds it unhealthy without a runtime and rolls back");
   } else {
+    printTrace();
     assert.equal(activeBuild(), R["212"].releaseId, JSON.stringify(s));
     assert.equal((await healthy()).buildId, R["212"].releaseId);
     assert.ok(fs.existsSync(releaseDir(predecessor)));
@@ -251,8 +314,71 @@ async function compat() {
   assert.ok(revoked(), "the household revocation survived");
 }
 
+/** Put the new root updater on the Hub with the unedited owner script. */
+function upgradeUpdater() {
+  const result = owner();
+  assert.equal(result.status, 0, `${result.stdout}${result.stderr}`);
+  assert.equal(updaterBuild(), R["212"].releaseId);
+}
+
+/** Make the updater's Python probe report a version this release carries no wheels for. */
+function unsupportedPython() {
+  const real = fs.realpathSync("/usr/bin/python3");
+  const venv = `${releaseDir(activeBuild())}/.venv-hive/bin/python3`;
+  if (fs.existsSync(venv)) { fs.chmodSync(path.dirname(venv), 0o755); fs.unlinkSync(venv); fs.symlinkSync(real, venv); }
+  fs.unlinkSync("/usr/bin/python3");
+  fs.writeFileSync("/usr/bin/python3", `#!/bin/sh\ncase "$*" in *sys.implementation*) echo "cpython 3 99 aarch64"; exit 0;; esac\nexec ${real} "$@"\n`, { mode: 0o755 });
+}
+
+async function newUpdater() {
+  const predecessor = R[from].releaseId;
+  if (mode === "new-hive-ok") await configureHive({ connected: false });
+  if (mode === "new-hive-loss") await configureHive({ connected: true });
+  if (mode === "abi-hive") await configureHive({ connected: false });
+  upgradeUpdater();
+  if (mode.startsWith("abi")) unsupportedPython();
+  const pid = mainPid("dinodia-os.service");
+  const s = await offer("212");
+  console.log(`  updater after the offer: ${JSON.stringify({ phase: s.phase, result: s.lastAttempt?.result, manualRecovery: s.manualRecovery })}`);
+  const candidate = releaseDir(R["212"].releaseId);
+  if (mode === "new-hive-ok") {
+    printTrace();
+    assert.equal(activeBuild(), R["212"].releaseId, JSON.stringify(s));
+    assert.equal((await healthy()).buildId, R["212"].releaseId);
+    assert.equal(hiveWorkers()[0], `${candidate}/.venv-hive/bin/python`, "the candidate's worker runs from the candidate's own environment");
+    assert.ok(trace.some((line) => line.includes("worker=212 runtimeReady=true")), "health reported the runtime ready on the candidate");
+    assert.equal(fs.statSync(`${candidate}/.venv-hive`).uid, 0, "root owns the runtime");
+    assert.notEqual(spawnSync("runuser", ["-u", "dinodia", "--", "test", "-w", `${candidate}/.venv-hive`]).status, 0, "the service account cannot write it");
+    sh("runuser", ["-u", "dinodia", "--", `${candidate}/.venv-hive/bin/python`, "-c", "from apyhiveapi import Hive"]);
+    ok("new updater + configured Hive: 2.0.12 is active on its own root-owned runtime, checked through probation");
+  } else if (mode === "new-hive-loss") {
+    await predecessorRestored(predecessor);
+    printTrace();
+    assert.equal(s.lastAttempt?.result, "HIVE_READINESS_FAILED", JSON.stringify(s));
+    assert.equal(s.phase, "rolled_back");
+    assert.ok(ran("212"), "the candidate really was started before the rollback");
+    assert.equal(JSON.parse(fs.readFileSync(STORE, "utf8")).integrations.hive.status, "connected", "Hive is connected again on the predecessor");
+    ok("new updater + Hive readiness lost on the candidate: rolled back to the predecessor, which runs its own environment and reconnects");
+  } else if (mode === "abi") {
+    printTrace();
+    assert.equal(activeBuild(), R["212"].releaseId, JSON.stringify(s));
+    assert.equal((await healthy()).buildId, R["212"].releaseId);
+    assert.equal(fs.existsSync(`${candidate}/.venv-hive`), false, "no runtime was built");
+    assert.match(sh("journalctl", ["-u", "dinodia-os-updater.service", "--no-pager"]), /release installed without its runtime \(HIVE_RUNTIME_ABI_UNSUPPORTED\)/);
+    ok("unsupported Python on a non-Hive Hub: the update installs without a Hive runtime");
+  } else {
+    assert.equal(s.lastAttempt?.result, "HIVE_RUNTIME_ABI_UNSUPPORTED", JSON.stringify(s));
+    assert.equal(activeBuild(), predecessor);
+    assert.equal(mainPid("dinodia-os.service"), pid, "refused before the app was stopped");
+    assert.equal(fs.existsSync(candidate), false, "the refused release was discarded");
+    ok("unsupported Python on a configured Hive Hub: refused before any interruption");
+  }
+  assert.ok(revoked(), "the household revocation survived");
+  assert.ok(fs.existsSync(releaseDir(predecessor)), "the rollback target is kept");
+}
+
 // `node --test` also loads files under test/: do nothing unless the rehearsal script asked for a mode.
-if (mode) setup().then(mode === "wrapper" ? wrapper : compat).then(() => console.log("REHEARSAL PASSED"), (error) => {
+if (mode) setup().then(mode === "wrapper" ? wrapper : mode.startsWith("compat") ? compat : newUpdater).then(() => console.log("REHEARSAL PASSED"), (error) => {
   console.error(`REHEARSAL FAILED: ${error.message}\n${String(error.stderr || "").slice(-1500)}`);
   console.error(spawnSync("journalctl", ["-u", "dinodia-os-updater.service", "-n", "40", "--no-pager"], { encoding: "utf8" }).stdout);
   process.exit(1);
