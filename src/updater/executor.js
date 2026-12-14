@@ -1081,6 +1081,8 @@ class NativeReleaseExecutor {
       if (error?.simulatedPowerLoss === true) throw error;
       let recoveryError = null;
       let blocked = false;
+      // The saved result only says "rolled_back" after a switch, so this line is the one record of why.
+      console.warn(`[updater] attempt failed: ${String(error.code || "failed").replace(/[^A-Za-z0-9_]/g, "").slice(0, 64)}`);
       if (switched) {
         try {
           const result = await this.#rollbackApplication(previous, attemptId, previousBuildId, attempt);

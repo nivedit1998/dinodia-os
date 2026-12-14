@@ -354,7 +354,8 @@ async function newUpdater() {
   } else if (mode === "new-hive-loss") {
     await predecessorRestored(predecessor);
     printTrace();
-    assert.equal(s.lastAttempt?.result, "HIVE_READINESS_FAILED", JSON.stringify(s));
+    assert.equal(s.lastAttempt?.result, "rolled_back", JSON.stringify(s));
+    assert.match(sh("journalctl", ["-u", "dinodia-os-updater.service", "--no-pager"]), /attempt failed: HIVE_READINESS_FAILED/, "rolled back for Hive readiness, not another check");
     assert.equal(s.phase, "rolled_back");
     assert.ok(ran("212"), "the candidate really was started before the rollback");
     assert.equal(JSON.parse(fs.readFileSync(STORE, "utf8")).integrations.hive.status, "connected", "Hive is connected again on the predecessor");

@@ -1217,10 +1217,13 @@ for (const [label, status, evidence, ok] of [
     const f = fixture(t, { limits: { hiveReadyAttempts: 2 } });
     hiveStore(f, { configured: true, enabled: true, status });
     withHiveHealth(f, (id) => (id === releaseId(1) ? {} : evidence));
+    const warned = t.mock.method(console, "warn", () => {});
     const result = await f.executor.execute(f.envelope(releaseId(2), "4.1.0", "attempt-00000001", f.artifactFor(releaseId(2)), { sequence: 1 }));
     assert.equal(result.ok, ok, JSON.stringify(result));
     assert.equal(f.activeBuild(), ok ? releaseId(2) : releaseId(1));
     if (!ok) assert.equal(result.code, "HIVE_READINESS_FAILED");
+    const causes = warned.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.startsWith("[updater] attempt failed:"));
+    assert.deepEqual(causes, ok ? [] : ["[updater] attempt failed: HIVE_READINESS_FAILED"], "the journal keeps why a switched release was rolled back");
   });
 }
 
