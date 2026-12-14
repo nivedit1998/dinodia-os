@@ -929,6 +929,8 @@ class NativeReleaseExecutor {
         // A transfer that can resume must not consume the attempt, otherwise the
         // same signed offer could never finish after an interruption.
         const used = resumable ? existing : [...existing.filter((entry) => (typeof entry === "string" ? entry : entry.attemptId) !== attemptId), { attemptId, expiresAt: payload.expiresAt }];
+        // Fixed code only: never the error text, which can quote file or household content.
+        console.warn(`[updater] attempt failed: ${String(error.code || "failed").replace(/[^A-Za-z0-9_]/g, "").slice(0, 64)}`);
         this.#saveState({ phase: "failed", usedAttemptIds: used, staged: null,
           lastAttempt: { attemptId: attempt?.attemptId ?? attemptId, baseAttemptId: attemptId, retries: attempt?.retries ?? 0, releaseId: payload.releaseId, phase: "failed", result: error.code || "failed", updatedAt: new Date(this.now()).toISOString() } });
       }

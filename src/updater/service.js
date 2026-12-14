@@ -131,27 +131,30 @@ function hostScopeDigest(releaseDir) {
   return hash.digest("hex");
 }
 
+// Every refusal carries a fixed code: the Hub reports it, so a failed update says which check stopped it.
+const refuse = (code, message) => { throw Object.assign(new Error(message), { code }); };
+
 function preflightCandidate(sourceDir, payload, { identityPath = IDENTITY_PATH, previousReleasePath = null } = {}) {
   const values = parseProductionEnv(path.join(sourceDir, ".env"));
-  if (values.get("NODE_ENV") !== "production" || String(values.get("DINODIA_PLATFORM_API_URL") || "").replace(/\/$/, "") !== "https://dinodia-platform-v2.vercel.app") throw new Error("candidate production origin is incompatible");
-  for (const forbidden of ["DINODIA_ADMIN_TOKEN", "DINODIA_HA_TOKEN", "DINODIA_PLATFORM_TOKEN", "DINODIA_PLATFORM_BOOTSTRAP_SECRET", "DINODIA_HA_PORT", "DINODIA_HUB_AGENT_PORT", "DINODIA_HA_HOST", "DINODIA_PLATFORM_HEARTBEAT_URL", "DINODIA_STATE_CHANGE_URL", "DINODIA_STATE_CHANGE_SECRET", "DINODIA_HA_USERNAME", "STAGE1_INTERNAL_OPERATOR_DAY_SESSION"]) if (values.has(forbidden)) throw new Error("candidate has forbidden compatibility authority");
-  for (const required of ["DINODIA_APP_PUBLIC_KEYS", "DINODIA_OPERATOR_PUBLIC_KEY", "DINODIA_MANUFACTURING_ROOT_PUBLIC_KEYS"]) if (!String(values.get(required) || "").trim()) throw new Error("candidate authentication configuration is incomplete");
+  if (values.get("NODE_ENV") !== "production" || String(values.get("DINODIA_PLATFORM_API_URL") || "").replace(/\/$/, "") !== "https://dinodia-platform-v2.vercel.app") refuse("CANDIDATE_ORIGIN_INCOMPATIBLE", "candidate production origin is incompatible");
+  for (const forbidden of ["DINODIA_ADMIN_TOKEN", "DINODIA_HA_TOKEN", "DINODIA_PLATFORM_TOKEN", "DINODIA_PLATFORM_BOOTSTRAP_SECRET", "DINODIA_HA_PORT", "DINODIA_HUB_AGENT_PORT", "DINODIA_HA_HOST", "DINODIA_PLATFORM_HEARTBEAT_URL", "DINODIA_STATE_CHANGE_URL", "DINODIA_STATE_CHANGE_SECRET", "DINODIA_HA_USERNAME", "STAGE1_INTERNAL_OPERATOR_DAY_SESSION"]) if (values.has(forbidden)) refuse("CANDIDATE_FORBIDDEN_AUTHORITY", "candidate has forbidden compatibility authority");
+  for (const required of ["DINODIA_APP_PUBLIC_KEYS", "DINODIA_OPERATOR_PUBLIC_KEY", "DINODIA_MANUFACTURING_ROOT_PUBLIC_KEYS"]) if (!String(values.get(required) || "").trim()) refuse("CANDIDATE_AUTH_INCOMPLETE", "candidate authentication configuration is incomplete");
   const packageJson = JSON.parse(fs.readFileSync(path.join(sourceDir, "package.json"), "utf8"));
-  if (!packageJson.version || packageJson.version === "0.5.0") throw new Error("candidate package version is invalid");
+  if (!packageJson.version || packageJson.version === "0.5.0") refuse("CANDIDATE_VERSION_INVALID", "candidate package version is invalid");
   const dependencies = { ...(packageJson.dependencies || {}), ...(packageJson.optionalDependencies || {}) };
   const modulesRoot = path.join(sourceDir, "node_modules");
-  if (!fs.statSync(modulesRoot, { throwIfNoEntry: false })?.isDirectory()) throw new Error("signed artifact is missing prebuilt runtime dependencies");
-  for (const dependency of Object.keys(dependencies)) if (!fs.statSync(path.join(modulesRoot, dependency), { throwIfNoEntry: false })?.isDirectory()) throw new Error("signed artifact is missing a declared runtime dependency");
+  if (!fs.statSync(modulesRoot, { throwIfNoEntry: false })?.isDirectory()) refuse("CANDIDATE_DEPENDENCIES_MISSING", "signed artifact is missing prebuilt runtime dependencies");
+  for (const dependency of Object.keys(dependencies)) if (!fs.statSync(path.join(modulesRoot, dependency), { throwIfNoEntry: false })?.isDirectory()) refuse("CANDIDATE_DEPENDENCIES_MISSING", "signed artifact is missing a declared runtime dependency");
   const identity = JSON.parse(fs.readFileSync(path.join(identityPath, "identity.json"), "utf8"));
-  if (!identity.serial || !Number.isInteger(Number(identity.generation)) || Number(identity.generation) < 1) throw new Error("enrolled identity is incomplete");
+  if (!identity.serial || !Number.isInteger(Number(identity.generation)) || Number(identity.generation) < 1) refuse("HUB_IDENTITY_INCOMPLETE", "enrolled identity is incomplete");
   const buildId = packageSourceFingerprint(sourceDir);
   if (previousReleasePath && hostScopeDigest(sourceDir) !== hostScopeDigest(previousReleasePath)) {
-    throw new Error("candidate changes host-scope files that an OTA application update cannot apply");
+    refuse("HOST_SCOPE_CHANGED", "candidate changes host-scope files that an OTA application update cannot apply");
   }
   if (buildId !== payload.releaseId || !Number.isSafeInteger(payload.minimumStoreSchemaVersion)
     || payload.minimumStoreSchemaVersion < 1 || payload.storeSchemaVersion !== NATIVE_AUTOMATION_STORE_VERSION
     || payload.minimumStoreSchemaVersion > NATIVE_AUTOMATION_STORE_VERSION) {
-    throw new Error("candidate build or store schema identity is incompatible");
+    refuse("CANDIDATE_IDENTITY_MISMATCH", "candidate build or store schema identity is incompatible");
   }
   return buildId;
 }

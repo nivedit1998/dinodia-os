@@ -313,6 +313,31 @@ test("updater preflight is data-only, checks production configuration and return
   assert.throws(() => preflightCandidate(source, payload, { identityPath: identityDir }), /incompatible/);
 });
 
+test("a candidate refused by preflight names the check, so the Hub does not report a bare failure", (t) => {
+  const root = tempRoot(t);
+  const make = (name) => {
+    const dir = path.join(root, name);
+    for (const sub of ["src", "public", "scripts", "docker", "systemd", "docs", "node_modules"]) fs.mkdirSync(path.join(dir, sub), { recursive: true });
+    fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ version: "4.2.0", dependencies: {} }));
+    for (const file of ["package-lock.json", "Dockerfile", "docker-compose.yml", ".env.example", "requirements-hive.in", "requirements-hive.lock", "THIRD_PARTY_NOTICES.md"]) fs.writeFileSync(path.join(dir, file), "reviewed test input\n");
+    fs.writeFileSync(path.join(dir, ".env"), "NODE_ENV=production\nDINODIA_PLATFORM_API_URL=https://dinodia-platform-v2.vercel.app\nDINODIA_APP_PUBLIC_KEYS=a\nDINODIA_OPERATOR_PUBLIC_KEY=a\nDINODIA_MANUFACTURING_ROOT_PUBLIC_KEYS=a\n");
+    return dir;
+  };
+  const candidate = make("candidate");
+  const predecessor = make("predecessor");
+  const identityDir = path.join(root, "identity");
+  fs.mkdirSync(identityDir);
+  fs.writeFileSync(path.join(identityDir, "identity.json"), JSON.stringify({ serial: "din-home-test", generation: 1 }));
+  const payload = { releaseId: packageSourceFingerprint(candidate), minimumStoreSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION, storeSchemaVersion: NATIVE_AUTOMATION_STORE_VERSION };
+  const check = () => preflightCandidate(candidate, payload, { identityPath: identityDir, previousReleasePath: predecessor });
+  assert.equal(check(), payload.releaseId);
+  // The 15.ai failure: macOS "._" companions in the predecessor's docker/ folder, unpacked on Linux.
+  fs.writeFileSync(path.join(predecessor, "docker", "._Dockerfile"), "metadata");
+  assert.throws(check, { code: "HOST_SCOPE_CHANGED" });
+  fs.rmSync(path.join(predecessor, "docker", "._Dockerfile"));
+  assert.throws(() => preflightCandidate(candidate, { ...payload, releaseId: "native-v2-other" }, { identityPath: identityDir }), { code: "CANDIDATE_IDENTITY_MISMATCH" });
+});
+
 test("candidate store compatibility executes the real Store against a disposable copy and preserves core rows", (t) => {
   const root = tempRoot(t);
   const dataFile = path.join(root, "data", "dinodia.json");
