@@ -16,12 +16,12 @@ async function reads(file, work) {
   return count;
 }
 
-test('a self-written Store is not re-read, but a changed one is still validated', async () => {
+test('the current Store is validated before rotating the recovery generation', async () => {
   const directory = await temp();
   const file = path.join(directory, 'dinodia.json');
   try {
     await persistStoreJson(file, '{"a":1}');
-    assert.equal(await reads(file, () => persistStoreJson(file, '{"a":2}')), 0);
+    assert.equal(await reads(file, () => persistStoreJson(file, '{"a":2}')), 1);
     await fs.writeFile(file, '{"a":3}');
     assert.equal(await reads(file, () => persistStoreJson(file, '{"a":4}')), 1, 'an outside change is re-read');
     await fs.writeFile(file, 'damaged');
@@ -31,7 +31,7 @@ test('a self-written Store is not re-read, but a changed one is still validated'
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 });
 
-test('the event journal and timing-only heating updates share the next write', async () => {
+test('event cursors and incident timestamps persist immediately; duration can wait', async () => {
   const directory = await temp();
   const file = path.join(directory, 'dinodia.json');
   const store = new Store(file);
@@ -41,12 +41,16 @@ test('the event journal and timing-only heating updates share the next write', a
     let writes = 0;
     const persist = store.persist.bind(store);
     store.persist = (...args) => { writes += 1; return persist(...args); };
-    await store.saveSecurity({ nativeEventSequence: 7, nativeEvents: [{ sequence: 7 }] }, { deferPersist: true });
+    await store.saveSecurity({ nativeEventSequence: 7, nativeEvents: [{ sequence: 7 }] });
+    assert.equal(JSON.parse(await fs.readFile(file, 'utf8')).security.nativeEventSequence, 7);
     await store.saveHeatingDemandControllerRuntime({ status: 'ready_to_control', lastEvaluationDurationMs: 9 });
-    assert.equal(writes, 0);
-    assert.equal(store.getSecurity().nativeEventSequence, 7);
+    assert.equal(writes, 1);
+    const lastEvaluationAt = new Date().toISOString();
+    await store.saveHeatingDemandControllerRuntime({ lastEvaluationAt });
+    assert.equal(writes, 2, 'incident timestamp is durable');
+    assert.equal(JSON.parse(await fs.readFile(file, 'utf8')).heatingDemandController.runtime.lastEvaluationAt, lastEvaluationAt);
     await store.saveHeatingDemandControllerRuntime({ commandPending: { mode: 'heat' } });
-    assert.equal(writes, 1, 'a heating decision is written immediately');
+    assert.equal(writes, 3, 'a heating decision is written immediately');
     const saved = JSON.parse(await fs.readFile(file, 'utf8'));
     assert.equal(saved.security.nativeEventSequence, 7);
     assert.equal(saved.heatingDemandController.runtime.lastEvaluationDurationMs, 9);

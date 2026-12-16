@@ -120,27 +120,10 @@ async function writeBytesAtomically(filePath, bytes, { mode = 0o600, beforeDirec
   }
 }
 
-// Identity of the generation this process last committed, per Store path. An unchanged
-// file does not need to be read and parsed again before it is replaced; anything that
-// differs (restart, restore, another writer, damage that changes it) is validated in full.
-const committedGenerations = new Map();
-const generationIdentity = (stat) => `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-function statGeneration(filePath) {
-  try {
-    const stat = fs.lstatSync(filePath, { bigint: true });
-    return stat.isFile() ? generationIdentity(stat) : null;
-  } catch (error) {
-    if (error?.code === "ENOENT") return null;
-    throw error;
-  }
-}
-
 async function persistStoreJson(filePath, serialized, { beforeDirectorySync = null } = {}) {
   const directory = path.dirname(filePath);
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-  const identity = statGeneration(filePath);
-  const current = identity && identity === committedGenerations.get(filePath) ? true : validateStoreFileSync(filePath);
-  committedGenerations.delete(filePath);
+  const current = validateStoreFileSync(filePath);
   ensureInitializedMarkerSync(filePath);
 
   if (current) {
@@ -160,8 +143,6 @@ async function persistStoreJson(filePath, serialized, { beforeDirectorySync = nu
   }
 
   await writeBytesAtomically(filePath, Buffer.from(serialized, "utf8"), { mode: 0o600, beforeDirectorySync });
-  const committed = statGeneration(filePath);
-  if (committed) committedGenerations.set(filePath, committed);
 }
 
 module.exports = {

@@ -2866,13 +2866,12 @@ class Store {
     return clone(this.state.security || initialState().security);
   }
 
-  async saveSecurity(patch = {}, { deferPersist = false } = {}) {
+  async saveSecurity(patch = {}) {
     this.state.security = {
       ...(this.state.security || initialState().security),
       ...clone(patch),
     };
-    if (deferPersist) this.schedulePersist();
-    else await this.persist();
+    await this.persist();
     return this.getSecurity();
   }
 
@@ -4156,7 +4155,8 @@ class Store {
     });
     // When only the evaluation timing moved there is no decision or command to protect,
     // so it can share the next write instead of rewriting the whole Store by itself.
-    const decision = ({ lastEvaluationAt, lastEvaluationDurationMs, ...rest } = {}) => JSON.stringify(rest);
+    // lastEvaluationAt also contributes to incident identity and stays durable.
+    const decision = ({ lastEvaluationDurationMs, ...rest } = {}) => JSON.stringify(rest);
     if (decision(current.runtime) === decision(this.state.heatingDemandController.runtime)) {
       this.schedulePersist();
       return clone(this.state.heatingDemandController);

@@ -1654,9 +1654,9 @@ function nativeDeviceView(principal, device) {
       const security = hubStore.getSecurity?.() || {};
       const sequence = Math.max(0, Number(security.nativeEventSequence || 0)) + 1;
       const events = [...(Array.isArray(security.nativeEvents) ? security.nativeEvents : []), { ...record, sequence, generatedAt: new Date(clock()).toISOString() }].slice(-1024);
-      // A resume journal, not authority: it shares the next Store write. A phone whose
-      // cursor is ahead after a power cut is told to take a fresh snapshot.
-      await hubStore.saveSecurity({ nativeEventSequence: sequence, nativeEvents: events }, { deferPersist: true });
+      // Persist the cursor before publishing: current clients can reconnect
+      // with a sequence alone, so reusing a published number can hide events.
+      await hubStore.saveSecurity({ nativeEventSequence: sequence, nativeEvents: events });
       const item = events[events.length - 1];
       for (const client of [...nativeEventClients]) sendNativeEvent(client, item).catch(() => client.socket.close(1011, "Event unavailable"));
     }).catch((error) => logger.warn(`[native-events] event journal write failed (${String(error?.code || "storage_unavailable")})`));
