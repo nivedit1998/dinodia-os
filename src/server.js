@@ -2920,7 +2920,7 @@ function nativeDeviceView(principal, device) {
         return nativeContractError(res, 403, "SCOPE_DENIED", "The Alexa delegation is outside the current permitted device scope");
       }
 
-      return runNativeDeviceSerial(String(command.deviceId || ""), async () => {
+      return hubStore.urgently(() => runNativeDeviceSerial(String(command.deviceId || ""), async () => {
         let idempotencyHash, commandDigest, operationDigest, membershipFingerprint, principalFingerprint, commandIdKey, commandResults, result;
         let claimed = false;
         let releaseDispatch;
@@ -3124,7 +3124,7 @@ function nativeDeviceView(principal, device) {
         } finally {
           releaseDispatch?.();
         }
-      });
+      }));
     }
 
     // The phone must obtain the current descriptor from the hub over the

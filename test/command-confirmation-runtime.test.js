@@ -59,6 +59,9 @@ for (const competingWrite of ['state event','catalogue']) test(`genuine report c
       if (patch.nativeCommandResults) outcomeQueued();
       return result;
     };
+    // Let events from the setup reports finish first, or the writer awaited below is never reached.
+    await new Promise(resolve=>setTimeout(resolve,100));
+    await hub.store.mutationQueue;
     const blocker = hub.store.mutateAtomically(async()=>{await gate;});
     await new Promise(resolve=>setImmediate(resolve));
     const bounded = promise => {

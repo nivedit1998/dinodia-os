@@ -25,6 +25,7 @@ const stateAnalytics = require('./sync/stateAnalytics');
 const { assertNoRestorePendingSync, ensureInitializedMarkerSync, hasInitializedMarkerSync, persistStoreJson, writeBytesAtomically } = require("./durableStoreFile");
 
 const STORE_MUTATION_CONTEXT = new AsyncLocalStorage();
+const STORE_URGENT_CONTEXT = new AsyncLocalStorage();
 const SERIALIZED_STORE_MUTATIONS = Object.freeze([
   "commit", "mutateAtomically", "persist", "fenceAreaDeletion", "progressAreaDeletion", "assignLogicalDevices", "activateLogicalDevicePolicies", "suppressLogicalDevice", "purgePrivateLogicalDevice", "acknowledgeTenantDeviceRemoval", "eraseOwnerHistoryForHomeCleanup", "resolveInFlightOwnerHistory", "upsertDevice", "migrateDeviceIdentity",
   "updateDeviceState", "deleteDevice", "deleteDevicesByProtocol", "saveArea", "ensureAreaByName", "removeArea", "deleteArea",
@@ -1362,6 +1363,8 @@ class Store {
     this.usageClockTrustedSinceMs = null;
     this.writeQueue = Promise.resolve();
     this.mutationQueue = Promise.resolve();
+    this.urgentMutations = [];
+    this.routineMutations = [];
     this.automationPolicyQueue = Promise.resolve();
     for (const methodName of SERIALIZED_STORE_MUTATIONS) {
       const method = this[methodName];
@@ -1372,10 +1375,21 @@ class Store {
 
   serializeMutation(work) {
     if (STORE_MUTATION_CONTEXT.getStore() === this) return work();
-    const operation = this.mutationQueue.then(() => STORE_MUTATION_CONTEXT.run(this, work));
-    this.mutationQueue = operation.catch(() => {});
-    return operation;
+    // Every caller adds one turn to the queue; each turn runs the oldest waiting
+    // tap first, otherwise the oldest routine change. Changes still run one at a
+    // time and each is saved before the next starts.
+    return new Promise((resolve, reject) => {
+      const lane = STORE_URGENT_CONTEXT.getStore() ? this.urgentMutations : this.routineMutations;
+      lane.push({ work, resolve, reject });
+      this.mutationQueue = this.mutationQueue.then(() => {
+        const job = this.urgentMutations.shift() || this.routineMutations.shift();
+        return new Promise((done) => done(STORE_MUTATION_CONTEXT.run(this, job.work))).then(job.resolve, job.reject);
+      });
+    });
   }
+
+  /// Changes made inside work (a person waiting on a device) go ahead of routine saves.
+  urgently(work) { return STORE_URGENT_CONTEXT.run(true, work); }
 
   getObservationPolicyRecords() {
     return clone(normalizeObservationPolicy(this.state.observationPolicy).records);
@@ -1767,7 +1781,7 @@ class Store {
       }
       this.state.updatedAt = new Date().toISOString();
       areaDeletion.reconcile(this.state, this.durableDeletionLedger);
-      const serialized = JSON.stringify(this.state, null, 2);
+      const serialized = JSON.stringify(this.state);
       try {
         await persistStoreJson(this.filePath, serialized);
       } catch (error) {

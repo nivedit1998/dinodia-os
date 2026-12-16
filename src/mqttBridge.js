@@ -586,7 +586,8 @@ class MqttBridge {
     await new Promise((resolve, reject) => {
       this.client.publish(topic, payload, { qos: 0, retain: false }, (error) => error ? reject(error) : resolve());
     });
-    await this.store.addEvent({ type: "device_command", deviceId: String(deviceId), protocol: "zigbee" });
+    // The log entry rides along with the next save rather than costing one of its own.
+    await this.store.addEvent({ type: "device_command", deviceId: String(deviceId), protocol: "zigbee" }, { deferPersist: true });
   }
 
   /// Hands an event to the observation policy; its failures never interrupt device handling.
