@@ -616,6 +616,10 @@ function createHub({ config = {}, store, mqttBridge, matterBridge, hiveBridge, g
   const commissioningEventClients = new Set();
   const nativeCommandOutcomeTimers = new Map();
   let nativeEventQueue = Promise.resolve();
+  const initialNativeJournal = hubStore.getSecurity?.() || {};
+  let committedNativeSequence = Math.max(0, Number(initialNativeJournal.nativeEventSequence || 0));
+  let committedNativeEvents = Array.isArray(initialNativeJournal.nativeEvents) ? initialNativeJournal.nativeEvents : [];
+  let pendingNativeEvents = null;
   async function drainStoreTasks() {
     for (let attempt = 0; attempt < 100; attempt += 1) {
       const pending = [...backgroundStoreTasks];
@@ -1439,7 +1443,7 @@ function nativeDeviceView(principal, device) {
   function nativeStreamId() { return nativeStreamIdValue; }
 
   function nativeSequence() {
-    return Math.max(0, Number(hubStore.getSecurity?.()?.nativeEventSequence || 0));
+    return committedNativeSequence;
   }
 
   function nativeAreasFor(principal) {
@@ -1650,14 +1654,41 @@ function nativeDeviceView(principal, device) {
   }
 
   function queueNativeEvent(record) {
+    if (pendingNativeEvents) {
+      pendingNativeEvents.push(record);
+      return nativeEventQueue;
+    }
+    const batch = pendingNativeEvents = [record];
     nativeEventQueue = nativeEventQueue.then(async () => {
-      const security = hubStore.getSecurity?.() || {};
-      const sequence = Math.max(0, Number(security.nativeEventSequence || 0)) + 1;
-      const events = [...(Array.isArray(security.nativeEvents) ? security.nativeEvents : []), { ...record, sequence, generatedAt: new Date(clock()).toISOString() }].slice(-1024);
-      await hubStore.saveSecurity({ nativeEventSequence: sequence, nativeEvents: events });
-      const item = events[events.length - 1];
-      for (const client of [...nativeEventClients]) sendNativeEvent(client, item).catch(() => client.socket.close(1011, "Event unavailable"));
-    }).catch((error) => logger.warn(`[native-events] event journal write failed (${String(error?.code || "storage_unavailable")})`));
+      // Coalesce reports queued behind a Store write and adjacent events in
+      // this burst. A single report waits at most one short collection period.
+      await new Promise(resolve => setTimeout(resolve, 12));
+      pendingNativeEvents = null;
+      for (let offset = 0; offset < batch.length; offset += 64) {
+        const items = batch.slice(offset, offset + 64).map((event, index) => ({
+          ...event, sequence: committedNativeSequence + index + 1, generatedAt: new Date(clock()).toISOString(),
+        }));
+        const events = [...committedNativeEvents, ...items].slice(-1024);
+        const sequence = items[items.length - 1].sequence;
+        await hubStore.mutateAtomically(state => {
+          state.security.nativeEventSequence = sequence;
+          state.security.nativeEvents = events;
+        });
+        committedNativeSequence = sequence;
+        committedNativeEvents = events;
+        for (const item of items) {
+          for (const client of [...nativeEventClients]) {
+            sendNativeEvent(client, item).catch(() => client.socket.close(1011, "Event unavailable"));
+          }
+        }
+      }
+    }).catch((error) => {
+      if (pendingNativeEvents === batch) pendingNativeEvents = null;
+      // A failed commit has no published cursor. Force consumers to refresh
+      // from an authorized snapshot rather than silently dropping an update.
+      for (const client of [...nativeEventClients]) client.socket.close(1011, "Event unavailable");
+      logger.warn(`[native-events] event journal write failed (${String(error?.code || "storage_unavailable")})`);
+    });
     return nativeEventQueue;
   }
 
@@ -5211,10 +5242,9 @@ function nativeDeviceView(principal, device) {
           stateEvidenceVersion: req.headers['x-dinodia-state-evidence-version'] === '2' ? 2 : 1 };
         nativeEventClients.add(client);
         clientSocket.once("close", () => { nativeEventClients.delete(client); clearInterval(client.authTimer); });
-        const security = hubStore.getSecurity?.() || {};
-        const events = Array.isArray(security.nativeEvents) ? security.nativeEvents : [];
-        const oldest = events.length ? Number(events[0].sequence) : Number(security.nativeEventSequence || 0) + 1;
-        if (after > 0 && after < oldest - 1) {
+        const events = committedNativeEvents;
+        const oldest = events.length ? Number(events[0].sequence) : committedNativeSequence + 1;
+        if (after > 0 && (after < oldest - 1 || after > committedNativeSequence)) {
           clientSocket.send(JSON.stringify({ error: { code: "RESNAPSHOT_REQUIRED", message: "The requested event cursor is no longer retained", requestId: crypto.randomUUID(), retryable: true } }));
           clientSocket.close(4409, "Resnapshot required");
           return;

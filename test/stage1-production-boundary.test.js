@@ -108,7 +108,17 @@ function websocketMessage(socket) {
   });
 }
 
+// Keep every message from the moment the socket is made: an event can arrive before the
+// HTTP response that caused it, as it can for a real app whose listener is always attached.
+function recordMessages(socket) {
+  socket.received = [];
+  socket.on("message", (data) => { try { socket.received.push(JSON.parse(data.toString())); } catch { /* not an event */ } });
+  return socket;
+}
+
 function websocketMessageMatching(socket, predicate, timeoutMs = 2500) {
+  const earlier = (socket.received || []).find((value) => predicate(value));
+  if (earlier) return Promise.resolve(earlier);
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { socket.off("message", onMessage); reject(new Error("Expected Native V1 event did not arrive")); }, timeoutMs);
     const onMessage = (data) => {
@@ -731,6 +741,7 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     assert.equal(restartedState?.observedAt, recoveredObservedAt, "restart preserves the adapter observation time instead of refreshing it");
     assert.equal(restartedState?.validUntil, recoveredState?.validUntil, "restart preserves the original validity deadline");
     nativeSocket = new WebSocket(`${base.replace("http", "ws")}/api/dinodia/v1/events?after=${nativeSnapshot.body.sequence}`, { headers });
+    recordMessages(nativeSocket);
     await new Promise((resolve, reject) => { nativeSocket.once("open", resolve); nativeSocket.once("error", reject); });
     const nativeAreas = await request(base, "/api/dinodia/v1/areas", { headers });
     assert.equal(nativeAreas.response.status, 200);
@@ -969,7 +980,11 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     base = `http://127.0.0.1:${hub.server.address().port}`;
     const restartedSnapshot = await request(base, "/api/dinodia/v1/snapshot", { headers });
     nativeSocket = new WebSocket(`${base.replace("http", "ws")}/api/dinodia/v1/events?after=${restartedSnapshot.body.sequence}`, { headers });
+    recordMessages(nativeSocket);
     await new Promise((resolve, reject) => { nativeSocket.once("open", resolve); nativeSocket.once("error", reject); });
+    const aheadSocket = recordMessages(new WebSocket(`${base.replace("http", "ws")}/api/dinodia/v1/events?after=${restartedSnapshot.body.sequence + 1000}`, { headers }));
+    const ahead = await websocketMessageMatching(aheadSocket, (event) => event.error);
+    assert.equal(ahead.error.code, "RESNAPSHOT_REQUIRED", "a cursor ahead of the saved journal, as after a power cut, gets a fresh snapshot");
     const persistedDispatchCount = hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length;
     const persistedRetry = await send(command);
     assert.equal(persistedRetry.response.status, 202, JSON.stringify(persistedRetry.body));
