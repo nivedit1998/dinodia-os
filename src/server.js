@@ -2144,9 +2144,29 @@ function nativeDeviceView(principal, device) {
     return pathname === "/api/status" || pathname === "/api/areas" || pathname === "/api/devices" || /^\/api\/devices\/[^/]+(?:\/support-bundle|\/capabilities)?$/.test(pathname);
   }
 
-  function runNativeCommandSerial(task) {
+  // Short critical sections (receipt claims, removals, conversions) share one
+  // queue. Radio dispatch for one device runs outside it, so a slow radiator
+  // never delays a light. Whole-device operations still wait for every
+  // dispatch already in progress before they run.
+  const nativeDeviceQueues = new Map();
+  const nativeActiveDispatches = new Set();
+  function runNativeClaimSerial(task) {
     const result = nativeCommandQueue.then(task, task);
     nativeCommandQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+  function runNativeCommandSerial(task) {
+    return runNativeClaimSerial(async () => {
+      while (nativeActiveDispatches.size) await Promise.allSettled([...nativeActiveDispatches]);
+      return task();
+    });
+  }
+  function runNativeDeviceSerial(deviceId, task) {
+    const tail = nativeDeviceQueues.get(deviceId) || Promise.resolve();
+    const result = tail.then(task, task);
+    const settled = result.then(() => undefined, () => undefined);
+    nativeDeviceQueues.set(deviceId, settled);
+    settled.then(() => { if (nativeDeviceQueues.get(deviceId) === settled) nativeDeviceQueues.delete(deviceId); });
     return result;
   }
 
@@ -2900,94 +2920,106 @@ function nativeDeviceView(principal, device) {
         return nativeContractError(res, 403, "SCOPE_DENIED", "The Alexa delegation is outside the current permitted device scope");
       }
 
-      return runNativeCommandSerial(async () => {
-        const security = hubStore.getSecurity?.() || {};
-        const nowMs = Number(clock());
-        const compacted = pruneNativeCommandReceipts(security.nativeCommandResults || {}, security.nativeCommandIdIndex || {}, nowMs);
-        const commandResults = compacted.results;
-        const commandIdIndex = compacted.commandIdIndex;
-        const idempotencyHash = crypto.createHash("sha256").update(`${scopedPrincipal.homeMembershipId || scopedPrincipal.membershipId}\n${headerKey}`, "utf8").digest("hex");
-        const commandDigest = crypto.createHash("sha256").update(stableJson(command), "utf8").digest("hex");
-        const operationDigest = nativeCommandOperationDigest(command);
-        const membershipFingerprint = crypto.createHash("sha256").update(String(scopedPrincipal.membershipId), "utf8").digest("hex");
-        const principalFingerprint = nativeCommandPrincipalFingerprint(scopedPrincipal);
-        const commandIdKey = nativeCommandIdKey(scopedPrincipal, command.commandId);
-        const prior = commandResults[idempotencyHash];
-        if (prior) {
-          if (prior.operationDigest && prior.operationDigest !== operationDigest) return nativeContractError(res, 409, "IDEMPOTENCY_CONFLICT", "This command ID was already used for a different operation");
-          if (prior.commandDigest !== commandDigest && !prior.operationDigest) return nativeContractError(res, 409, "REVISION_CONFLICT", "This idempotency key was used for a different command");
-          if (prior.status === "rejected") return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "The original command was not dispatched because authority changed; refresh and confirm again");
-          if (prior.commandDigest !== commandDigest && prior.operationDigest === operationDigest) return json(res, 202, prior.result);
-          return json(res, 202, prior.result);
-        }
-        const priorKey = commandIdIndex[commandIdKey];
-        const priorCommand = priorKey ? commandResults[priorKey] : Object.values(commandResults).find((entry) =>
-          (entry?.principalFingerprint === principalFingerprint || entry?.membershipFingerprint === membershipFingerprint) &&
-          entry?.result?.commandId === command.commandId);
-        if (priorCommand) {
-          if (!priorCommand.operationDigest || priorCommand.operationDigest !== operationDigest) return nativeContractError(res, 409, "IDEMPOTENCY_CONFLICT", "This command ID was already used for a different operation");
-          if (priorCommand.status === "rejected") return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "The original command was not dispatched because authority changed; refresh and confirm again");
-          return json(res, 202, priorCommand.result);
-        }
-        if (Object.keys(commandResults).length >= nativeCommandReceiptCapacity) {
-          return nativeContractError(res, 503, "CONTROL_UNAVAILABLE", "The hub command receipt store is full; no command was dispatched", true);
-        }
+      return runNativeDeviceSerial(String(command.deviceId || ""), async () => {
+        let idempotencyHash, commandDigest, operationDigest, membershipFingerprint, principalFingerprint, commandIdKey, commandResults, result;
+        let claimed = false;
+        let releaseDispatch;
+        const early = await runNativeClaimSerial(async () => {
+          const security = hubStore.getSecurity?.() || {};
+          const nowMs = Number(clock());
+          const compacted = pruneNativeCommandReceipts(security.nativeCommandResults || {}, security.nativeCommandIdIndex || {}, nowMs);
+          commandResults = compacted.results;
+          const commandIdIndex = compacted.commandIdIndex;
+          idempotencyHash = crypto.createHash("sha256").update(`${scopedPrincipal.homeMembershipId || scopedPrincipal.membershipId}\n${headerKey}`, "utf8").digest("hex");
+          commandDigest = crypto.createHash("sha256").update(stableJson(command), "utf8").digest("hex");
+          operationDigest = nativeCommandOperationDigest(command);
+          membershipFingerprint = crypto.createHash("sha256").update(String(scopedPrincipal.membershipId), "utf8").digest("hex");
+          principalFingerprint = nativeCommandPrincipalFingerprint(scopedPrincipal);
+          commandIdKey = nativeCommandIdKey(scopedPrincipal, command.commandId);
+          const prior = commandResults[idempotencyHash];
+          if (prior) {
+            if (prior.operationDigest && prior.operationDigest !== operationDigest) return nativeContractError(res, 409, "IDEMPOTENCY_CONFLICT", "This command ID was already used for a different operation");
+            if (prior.commandDigest !== commandDigest && !prior.operationDigest) return nativeContractError(res, 409, "REVISION_CONFLICT", "This idempotency key was used for a different command");
+            if (prior.status === "rejected") return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "The original command was not dispatched because authority changed; refresh and confirm again");
+            if (prior.commandDigest !== commandDigest && prior.operationDigest === operationDigest) return json(res, 202, prior.result);
+            return json(res, 202, prior.result);
+          }
+          const priorKey = commandIdIndex[commandIdKey];
+          const priorCommand = priorKey ? commandResults[priorKey] : Object.values(commandResults).find((entry) =>
+            (entry?.principalFingerprint === principalFingerprint || entry?.membershipFingerprint === membershipFingerprint) &&
+            entry?.result?.commandId === command.commandId);
+          if (priorCommand) {
+            if (!priorCommand.operationDigest || priorCommand.operationDigest !== operationDigest) return nativeContractError(res, 409, "IDEMPOTENCY_CONFLICT", "This command ID was already used for a different operation");
+            if (priorCommand.status === "rejected") return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "The original command was not dispatched because authority changed; refresh and confirm again");
+            return json(res, 202, priorCommand.result);
+          }
+          if (Object.keys(commandResults).length >= nativeCommandReceiptCapacity) {
+            return nativeContractError(res, 503, "CONTROL_UNAVAILABLE", "The hub command receipt store is full; no command was dispatched", true);
+          }
 
-        // Re-read authority after entering the serial queue. The DTO checked
-        // above may have been retired, moved, made read-only, or replaced
-        // while this request waited behind another command.
-        const liveDevice = hubStore.getDevice(String(command.deviceId || ""));
-        if (!liveDevice || !appCanReadDevice(scopedPrincipal, liveDevice)) return nativeContractError(res, 404, "RESOURCE_NOT_FOUND", "The selected device is unavailable");
-        const liveDto = serializeNativeDevice({ device: nativeDeviceView(scopedPrincipal, liveDevice), homeId: String(scopedPrincipal.homeId), homeMembershipId: String(scopedPrincipal.membershipId), role: String(scopedPrincipal.householdRole), areaIds: (scopedPrincipal.areaIds || []).map(String), surfaces: allProjectedSurfaces(liveDevice), revision: Number(liveDevice.presentation?.descriptorRevision || 0) });
-        const liveControl = liveDto?.controls.find((candidate) => candidate.controlId === command.controlId);
-        if (!liveDto || liveDto.lifecycle !== "installed" || liveDto.descriptorRevision !== command.descriptorRevision || !liveControl || stableJson(liveControl) !== stableJson(control) || !validateNativeCommand(command, liveDto, liveControl, String(scopedPrincipal.membershipId))) {
-          return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "The current device or control authority changed; refresh before retrying");
-        }
-        const liveEntity = nativeRawEntityForControl(liveDevice, liveControl.controlId);
-        const liveBinding = nativeCommandBinding({ ...liveControl, value: command.value }, liveEntity);
-        if (!liveEntity || !liveBinding || !appCanCommandDevice(scopedPrincipal, liveDevice, { controlId: liveControl.controlId }, liveEntity, String(liveBinding.serviceId || "").toLowerCase())) {
-          return nativeContractError(res, 403, "SCOPE_DENIED", "The current control is no longer writable for this membership");
-        }
+          // Re-read authority after entering the serial queue. The DTO checked
+          // above may have been retired, moved, made read-only, or replaced
+          // while this request waited behind another command.
+          const liveDevice = hubStore.getDevice(String(command.deviceId || ""));
+          if (!liveDevice || !appCanReadDevice(scopedPrincipal, liveDevice)) return nativeContractError(res, 404, "RESOURCE_NOT_FOUND", "The selected device is unavailable");
+          const liveDto = serializeNativeDevice({ device: nativeDeviceView(scopedPrincipal, liveDevice), homeId: String(scopedPrincipal.homeId), homeMembershipId: String(scopedPrincipal.membershipId), role: String(scopedPrincipal.householdRole), areaIds: (scopedPrincipal.areaIds || []).map(String), surfaces: allProjectedSurfaces(liveDevice), revision: Number(liveDevice.presentation?.descriptorRevision || 0) });
+          const liveControl = liveDto?.controls.find((candidate) => candidate.controlId === command.controlId);
+          if (!liveDto || liveDto.lifecycle !== "installed" || liveDto.descriptorRevision !== command.descriptorRevision || !liveControl || stableJson(liveControl) !== stableJson(control) || !validateNativeCommand(command, liveDto, liveControl, String(scopedPrincipal.membershipId))) {
+            return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "The current device or control authority changed; refresh before retrying");
+          }
+          const liveEntity = nativeRawEntityForControl(liveDevice, liveControl.controlId);
+          const liveBinding = nativeCommandBinding({ ...liveControl, value: command.value }, liveEntity);
+          if (!liveEntity || !liveBinding || !appCanCommandDevice(scopedPrincipal, liveDevice, { controlId: liveControl.controlId }, liveEntity, String(liveBinding.serviceId || "").toLowerCase())) {
+            return nativeContractError(res, 403, "SCOPE_DENIED", "The current control is no longer writable for this membership");
+          }
 
-        const requiresStepUp = liveControl.stepUpPolicy === "required" || ["security_lock", "lock_state"].includes(liveControl.semanticRole);
-        if (requiresStepUp && (!offlinePrincipal || alexaPath)) {
-          const proof = String(req.headers["x-dinodia-step-up-proof"] || "");
-          const descriptorDigest = stepUpDescriptorDigest(liveDevice);
-          if (!descriptorDigest) return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "Refresh the current device controls before confirming this operation");
-          const requestedValue = command.value && typeof command.value === "object" && !Array.isArray(command.value)
-            ? { ...command.value, controlId: liveControl.controlId }
-            : { value: command.value ?? null, controlId: liveControl.controlId };
-          const approved = await stepUpVerifier.verify(proof, {
-            actorId: scopedPrincipal.sub,
-            trustedDeviceId: scopedPrincipal.trustedDeviceId,
-            trustedSessionId: scopedPrincipal.sid,
-            homeId: scopedPrincipal.homeId,
-            membershipId: scopedPrincipal.membershipId,
-            hubInstallId: scopedPrincipal.hubInstallId,
-            operation: "device_sensitive_command",
-            targetIds: [liveDevice.id],
-            value: descriptorBoundValue(requestedValue, { [liveDevice.id]: descriptorDigest }),
+          const requiresStepUp = liveControl.stepUpPolicy === "required" || ["security_lock", "lock_state"].includes(liveControl.semanticRole);
+          if (requiresStepUp && (!offlinePrincipal || alexaPath)) {
+            const proof = String(req.headers["x-dinodia-step-up-proof"] || "");
+            const descriptorDigest = stepUpDescriptorDigest(liveDevice);
+            if (!descriptorDigest) return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "Refresh the current device controls before confirming this operation");
+            const requestedValue = command.value && typeof command.value === "object" && !Array.isArray(command.value)
+              ? { ...command.value, controlId: liveControl.controlId }
+              : { value: command.value ?? null, controlId: liveControl.controlId };
+            const approved = await stepUpVerifier.verify(proof, {
+              actorId: scopedPrincipal.sub,
+              trustedDeviceId: scopedPrincipal.trustedDeviceId,
+              trustedSessionId: scopedPrincipal.sid,
+              homeId: scopedPrincipal.homeId,
+              membershipId: scopedPrincipal.membershipId,
+              hubInstallId: scopedPrincipal.hubInstallId,
+              operation: "device_sensitive_command",
+              targetIds: [liveDevice.id],
+              value: descriptorBoundValue(requestedValue, { [liveDevice.id]: descriptorDigest }),
+            });
+            if (!approved || approved.jti !== String(command.stepUpOperationId || "")) return nativeContractError(res, 403, "STEP_UP_REQUIRED", "A fresh confirmation for this exact operation is required");
+          }
+
+          result = { commandId: command.commandId, homeId: command.homeId, status: "accepted", acceptedAt: new Date(clock()).toISOString(), completedAt: null, errorCode: null };
+          const beforeObservation = normalizedNativeObservedValue(liveDevice, liveControl);
+          commandResults[idempotencyHash] = {
+            commandDigest, operationDigest, membershipFingerprint, principalFingerprint, commandIdKey,
+            homeId: String(scopedPrincipal.homeId), membershipId: String(scopedPrincipal.membershipId), areaIds: (scopedPrincipal.areaIds || []).map(String),
+            accountId: String(scopedPrincipal.sub), policyRevision: Number(scopedPrincipal.policyRevision || 0),
+            deviceId: String(command.deviceId), controlId: String(command.controlId), requestedValue: command.value,
+            observationRevision: beforeObservation.revision, observationAt: Number.isFinite(beforeObservation.observedAtMs) ? new Date(beforeObservation.observedAtMs).toISOString() : null,
+            status: "dispatching", result,
+          };
+          commandIdIndex[commandIdKey] = idempotencyHash;
+          await hubStore.mutateAtomically((state) => {
+            const current = state.security || (state.security = {});
+            const live = pruneNativeCommandReceipts(current.nativeCommandResults || {}, current.nativeCommandIdIndex || {}, nowMs);
+            current.nativeCommandResults = { ...live.results, [idempotencyHash]: commandResults[idempotencyHash] };
+            current.nativeCommandIdIndex = { ...live.commandIdIndex, [commandIdKey]: idempotencyHash };
           });
-          if (!approved || approved.jti !== String(command.stepUpOperationId || "")) return nativeContractError(res, 403, "STEP_UP_REQUIRED", "A fresh confirmation for this exact operation is required");
-        }
-
-        const result = { commandId: command.commandId, homeId: command.homeId, status: "accepted", acceptedAt: new Date(clock()).toISOString(), completedAt: null, errorCode: null };
-        const beforeObservation = normalizedNativeObservedValue(liveDevice, liveControl);
-        commandResults[idempotencyHash] = {
-          commandDigest, operationDigest, membershipFingerprint, principalFingerprint, commandIdKey,
-          homeId: String(scopedPrincipal.homeId), membershipId: String(scopedPrincipal.membershipId), areaIds: (scopedPrincipal.areaIds || []).map(String),
-          accountId: String(scopedPrincipal.sub), policyRevision: Number(scopedPrincipal.policyRevision || 0),
-          deviceId: String(command.deviceId), controlId: String(command.controlId), requestedValue: command.value,
-          observationRevision: beforeObservation.revision, observationAt: Number.isFinite(beforeObservation.observedAtMs) ? new Date(beforeObservation.observedAtMs).toISOString() : null,
-          status: "dispatching", result,
-        };
-        commandIdIndex[commandIdKey] = idempotencyHash;
-        await hubStore.mutateAtomically((state) => {
-          const current = state.security || (state.security = {});
-          const live = pruneNativeCommandReceipts(current.nativeCommandResults || {}, current.nativeCommandIdIndex || {}, nowMs);
-          current.nativeCommandResults = { ...live.results, [idempotencyHash]: commandResults[idempotencyHash] };
-          current.nativeCommandIdIndex = { ...live.commandIdIndex, [commandIdKey]: idempotencyHash };
+          claimed = true;
+          // Mark this dispatch active before leaving the claim queue, so a
+          // whole-device operation queued next waits for it.
+          const active = new Promise((resolve) => { releaseDispatch = () => { nativeActiveDispatches.delete(active); resolve(); }; });
+          nativeActiveDispatches.add(active);
+          return undefined;
         });
+        if (!claimed) return early;
         // The confirmation window starts at the claim, so a stalled dispatch still settles.
         scheduleNativeCommandTimeout(idempotencyHash);
         try {
@@ -3089,6 +3121,8 @@ function nativeDeviceView(principal, device) {
           // dispatch failed or timed out. Never replace it from the old claim.
           const currentResult = hubStore.getSecurity?.()?.nativeCommandResults?.[idempotencyHash]?.result;
           return json(res, 202, settled || currentResult || nativeCommandOutcome(result, "uncertain", "COMMAND_OUTCOME_UNCERTAIN"));
+        } finally {
+          releaseDispatch?.();
         }
       });
     }
