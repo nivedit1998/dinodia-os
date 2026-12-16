@@ -1654,7 +1654,9 @@ function nativeDeviceView(principal, device) {
       const security = hubStore.getSecurity?.() || {};
       const sequence = Math.max(0, Number(security.nativeEventSequence || 0)) + 1;
       const events = [...(Array.isArray(security.nativeEvents) ? security.nativeEvents : []), { ...record, sequence, generatedAt: new Date(clock()).toISOString() }].slice(-1024);
-      await hubStore.saveSecurity({ nativeEventSequence: sequence, nativeEvents: events });
+      // A resume journal, not authority: it shares the next Store write. A phone whose
+      // cursor is ahead after a power cut is told to take a fresh snapshot.
+      await hubStore.saveSecurity({ nativeEventSequence: sequence, nativeEvents: events }, { deferPersist: true });
       const item = events[events.length - 1];
       for (const client of [...nativeEventClients]) sendNativeEvent(client, item).catch(() => client.socket.close(1011, "Event unavailable"));
     }).catch((error) => logger.warn(`[native-events] event journal write failed (${String(error?.code || "storage_unavailable")})`));
@@ -5214,7 +5216,7 @@ function nativeDeviceView(principal, device) {
         const security = hubStore.getSecurity?.() || {};
         const events = Array.isArray(security.nativeEvents) ? security.nativeEvents : [];
         const oldest = events.length ? Number(events[0].sequence) : Number(security.nativeEventSequence || 0) + 1;
-        if (after > 0 && after < oldest - 1) {
+        if (after > 0 && (after < oldest - 1 || after > Number(security.nativeEventSequence || 0))) {
           clientSocket.send(JSON.stringify({ error: { code: "RESNAPSHOT_REQUIRED", message: "The requested event cursor is no longer retained", requestId: crypto.randomUUID(), retryable: true } }));
           clientSocket.close(4409, "Resnapshot required");
           return;
