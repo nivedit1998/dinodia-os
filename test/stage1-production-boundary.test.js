@@ -640,6 +640,20 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     const initialDeviceDto = nativeSnapshot.body.data.devices.find((item) => item.id === deviceId);
     const powerControlId = initialDeviceDto?.controls.find((control) => control.semanticRole === "power")?.controlId;
     const initialPowerState = nativeSnapshot.body.data.states.find((state) => state.deviceId === deviceId && state.controlId === powerControlId);
+    {
+      // An unchanged catalogue is not rewritten on every read.
+      const originalSaveSecurity = hub.store.saveSecurity.bind(hub.store);
+      let catalogueWrites = 0;
+      hub.store.saveSecurity = async (patch, ...rest) => {
+        if (patch && Object.hasOwn(patch, "nativeCatalogIndex")) catalogueWrites += 1;
+        return originalSaveSecurity(patch, ...rest);
+      };
+      try {
+        const repeatRead = await request(base, "/api/dinodia/v1/snapshot", { headers });
+        assert.equal(repeatRead.response.status, 200);
+        assert.equal(catalogueWrites, 0, "a repeated snapshot with an unchanged catalogue performs no catalogue write");
+      } finally { hub.store.saveSecurity = originalSaveSecurity; }
+    }
     const evidenceSnapshot = await request(base, "/api/dinodia/v1/snapshot", { headers: { ...headers, 'X-Dinodia-State-Evidence-Version': '2' } });
     assert.equal(evidenceSnapshot.body.data.stateEvidenceVersion, 2, "new clients explicitly negotiate the evidence contract on the real authenticated snapshot route");
     const evidencePower = evidenceSnapshot.body.data.states.find(state => state.controlId === powerControlId);
@@ -1089,6 +1103,9 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     const queuedCommand = { ...command, commandId: "command-native-queued-descriptor-change", idempotencyKey: "native-command-idempotency-queued-change", value: false };
     const queuedRequest = send(queuedCommand);
     await dispatchClaimSaved;
+    const claimOnlyReceipt = await request(base, `/api/dinodia/v1/commands/${encodeURIComponent(queuedCommand.commandId)}`, { headers });
+    assert.equal(claimOnlyReceipt.response.status, 503, "a dispatch claim is not reported as acceptance");
+    assert.equal(claimOnlyReceipt.body.error.code, "CONTROL_UNAVAILABLE");
     await hub.store.upsertDevice({
       ...currentDevice,
       entities: {

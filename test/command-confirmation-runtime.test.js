@@ -71,6 +71,8 @@ for (const competingWrite of ['state event','catalogue']) test(`genuine report c
       hub.store.mutateAtomically = mutator => { const result=originalMutate(mutator); outcomeQueued(); return result; };
       receiptRequest = get('/api/dinodia/v1/commands/test-command');
       await bounded(outcomeReady);
+      // Only a changed catalogue is written; force one so the competing write is real.
+      hub.store.state.security.nativeCatalogIndex = [];
       catalog = get('/api/dinodia/v1/devices');
       await bounded(catalogReady);
     } else {

@@ -1476,24 +1476,35 @@ function nativeDeviceView(principal, device) {
     return device?.retired === true || ["RETIRED", "REMOVED", "REPLACED", "DEREGISTERED", "RECOMMISSION_REQUIRED"].includes(String(device?.lifecycle || "").toUpperCase());
   }
 
+  // The catalogue index only changes when a device's descriptor, area or
+  // controls change. Returns null when the stored index already matches.
+  function nextNativeCatalogIndex(devices) {
+    const security = hubStore.getSecurity?.() || {};
+    const prior = Array.isArray(security.nativeCatalogIndex) ? security.nativeCatalogIndex : [];
+    const byId = new Map(prior.map((entry) => [String(entry.deviceId), entry]));
+    for (const dto of devices) {
+      byId.set(dto.id, {
+        deviceId: dto.id,
+        alias: String(hubStore.getDevice(dto.id)?.haDeviceId || dto.id),
+        homeId: dto.homeId,
+        areaIds: dto.areaIds,
+        managementClass: dto.managementClass,
+        ownerMembershipId: dto.ownerMembershipId || null,
+        descriptorRevision: dto.descriptorRevision,
+        controlIds: dto.controls.map((control) => control.controlId),
+      });
+    }
+    const next = [...byId.values()].slice(-512);
+    return stableJson(next) === stableJson(prior) ? null : next;
+  }
+
   function rememberNativeCatalog(devices) {
+    // An unchanged catalogue needs no Store write, so a read never waits
+    // behind queued event or receipt writes for it.
+    if (!nextNativeCatalogIndex(devices)) return Promise.resolve();
     nativeEventQueue = nativeEventQueue.then(async () => {
-      const security = hubStore.getSecurity?.() || {};
-      const prior = Array.isArray(security.nativeCatalogIndex) ? security.nativeCatalogIndex : [];
-      const byId = new Map(prior.map((entry) => [String(entry.deviceId), entry]));
-      for (const dto of devices) {
-        byId.set(dto.id, {
-          deviceId: dto.id,
-          alias: String(hubStore.getDevice(dto.id)?.haDeviceId || dto.id),
-          homeId: dto.homeId,
-          areaIds: dto.areaIds,
-          managementClass: dto.managementClass,
-          ownerMembershipId: dto.ownerMembershipId || null,
-          descriptorRevision: dto.descriptorRevision,
-          controlIds: dto.controls.map((control) => control.controlId),
-        });
-      }
-      await hubStore.saveSecurity({ nativeCatalogIndex: [...byId.values()].slice(-512) });
+      const next = nextNativeCatalogIndex(devices);
+      if (next) await hubStore.saveSecurity({ nativeCatalogIndex: next });
     }).catch((error) => logger.warn(`[native-events] catalogue cursor write failed (${String(error?.code || "storage_unavailable")})`));
     return nativeEventQueue;
   }
@@ -2685,6 +2696,9 @@ function nativeDeviceView(principal, device) {
       entries = Object.values(hubStore.getSecurity?.()?.nativeCommandResults || {});
       receipt = entries.find((entry) => entry?.membershipFingerprint === membershipFingerprint && entry?.result?.commandId === commandId);
       if (!receipt) return nativeContractError(res, 404, "RESOURCE_NOT_FOUND", "The command receipt is unavailable to this membership");
+      // A dispatch claim is not acceptance: the final authority check and the
+      // adapter hand-off have not finished. Ask the caller to read again.
+      if (receipt.status === "dispatching") return nativeContractError(res, 503, "CONTROL_UNAVAILABLE", "The command is still being dispatched; read its receipt again shortly", true);
       return json(res, 200, receipt.result);
     }
 
