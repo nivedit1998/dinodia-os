@@ -10,6 +10,28 @@ const { ZigbeeEventNormalizer } = require("./integrations/zigbee/eventNormalizer
 const { ZigbeePairingSession } = require("./integrations/zigbee/pairingSession");
 const { stableDeviceId } = require("./capabilities/identity");
 const { nativeControlId } = require("./store");
+
+/// Merges a newer live report into one still waiting, or returns null when both must be
+/// handled separately: retained replays, button actions and non-object payloads are never merged.
+function mergedLiveReport(waiting, payload, packet) {
+  if (waiting.packet?.retain !== false || packet?.retain !== false) return null;
+  const parse = (bytes) => {
+    try {
+      const value = JSON.parse(Buffer.isBuffer(bytes) ? bytes.toString("utf8") : String(bytes));
+      return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+    } catch { return null; }
+  };
+  const older = parse(waiting.payload);
+  const newer = parse(payload);
+  if (!older || !newer) return null;
+  if ("action" in older || "action" in newer) return null;
+  // An out-of-order (older) report is left to the normal path, which refuses to let it win.
+  const olderSeen = Date.parse(String(older.last_seen ?? ""));
+  const newerSeen = Date.parse(String(newer.last_seen ?? ""));
+  if (Number.isFinite(olderSeen) !== Number.isFinite(newerSeen)) return null;
+  if (Number.isFinite(olderSeen) && newerSeen < olderSeen) return null;
+  return Buffer.from(JSON.stringify({ ...older, ...newer }));
+}
 const { isMachineName } = require("./deviceNaming");
 const { sourceFingerprint } = require("./capabilities/devicePresentation");
 const { buildPublicCommissioningCatalogue } = require("./commissioning/publicDeviceCatalogue");
@@ -72,6 +94,7 @@ class MqttBridge {
     this.remoteEventWindow = new Map();
     this.pendingRemovals = new Map();
     this.deviceObservationQueue = new Map();
+    this.waitingDeviceObservations = new Map();
     // Hub-managed observation policy (src/observation/reconciler.js); set by the server.
     this.observationPolicy = null;
     this.discovery = {};
@@ -266,8 +289,25 @@ class MqttBridge {
     const parts = relative.split('/');
     if (parts[0] && parts[0] !== 'bridge' && (parts.length === 1 || parts.length === 2 && parts[1] === 'availability')) {
       const id = this.resolveDeviceId(parts[0]);
+      // A device that reports faster than the Store can save would otherwise build an
+      // ever-growing backlog. A live report still waiting its turn absorbs newer live
+      // reports from the same topic (newest values win), so at most one waits per topic.
+      const waitingKey = `${id}\u0000${topic}`;
+      const waiting = this.waitingDeviceObservations.get(waitingKey);
+      const merged = waiting ? mergedLiveReport(waiting, payload, packet) : null;
+      if (merged) {
+        waiting.payload = merged;
+        waiting.packet = packet;
+        return waiting.work;
+      }
+      const entry = { payload, packet, work: null };
       const previous = this.deviceObservationQueue.get(id) || Promise.resolve();
-      const work = previous.catch(() => {}).then(() => this.handleMessageNow(topic, payload, packet));
+      const work = previous.catch(() => {}).then(() => {
+        if (this.waitingDeviceObservations.get(waitingKey) === entry) this.waitingDeviceObservations.delete(waitingKey);
+        return this.handleMessageNow(topic, entry.payload, entry.packet);
+      });
+      entry.work = work;
+      this.waitingDeviceObservations.set(waitingKey, entry);
       this.deviceObservationQueue.set(id, work);
       try { return await work; }
       finally { if (this.deviceObservationQueue.get(id) === work) this.deviceObservationQueue.delete(id); }
