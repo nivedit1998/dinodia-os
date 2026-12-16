@@ -973,11 +973,22 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
       await nativeSocketClosed;
       nativeSocket = null;
     }
+    // Emulate an accepted operation left in the Store with its confirmation timer lost.
+    const interruptedId = "command-accepted-before-restart";
+    await hub.store.mutateAtomically(state => {
+      const receipts = state.security.nativeCommandResults;
+      const template = Object.values(receipts).find(entry => entry.result?.commandId === command.commandId);
+      receipts["accepted-before-restart"] = { ...template, status: "accepted", requestedValue: false,
+        result: { ...template.result, commandId: interruptedId, status: "accepted", completedAt: null,
+          acceptedAt: new Date(controlledClock - 1000).toISOString() } };
+    });
     await hub.stop();
     hub = makeHub();
     await hub.start();
     originalUpdateEntity = hub.store.updateEntity.bind(hub.store);
     base = `http://127.0.0.1:${hub.server.address().port}`;
+    const interrupted = await request(base, `/api/dinodia/v1/commands/${interruptedId}`, { headers });
+    assert.equal(interrupted.body.status, "timed_out", "a lost timer cannot strand an accepted command forever");
     const restartedSnapshot = await request(base, "/api/dinodia/v1/snapshot", { headers });
     nativeSocket = new WebSocket(`${base.replace("http", "ws")}/api/dinodia/v1/events?after=${restartedSnapshot.body.sequence}`, { headers });
     recordMessages(nativeSocket);

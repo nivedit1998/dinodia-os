@@ -1904,22 +1904,35 @@ function nativeDeviceView(principal, device) {
   }
 
   async function recoverInterruptedNativeCommands() {
-    if (!Object.values(hubStore.getSecurity?.()?.nativeCommandResults || {}).some(entry => entry?.status === "dispatching")) return;
+    if (!Object.values(hubStore.getSecurity?.()?.nativeCommandResults || {}).some(entry => entry?.status === "dispatching" || entry?.status === "accepted")) return;
     await hubStore.mutateAtomically((state) => {
       for (const [key, entry] of Object.entries(state.security?.nativeCommandResults || {})) {
-        if (entry?.status !== "dispatching") continue;
-        state.security.nativeCommandResults[key] = { ...entry, status: "uncertain", result: nativeCommandOutcome(entry.result || {}, "uncertain", "COMMAND_INTERRUPTED") };
+        if (entry?.status === "dispatching") {
+          state.security.nativeCommandResults[key] = { ...entry, status: "uncertain", result: nativeCommandOutcome(entry.result || {}, "uncertain", "COMMAND_INTERRUPTED") };
+        }
+        if (entry?.status !== "accepted") continue;
+        const acceptedAt = Date.parse(entry.result?.acceptedAt);
+        if (!Number.isFinite(acceptedAt) || acceptedAt + nativeCommandConfirmationTimeoutMs <= Number(clock())) {
+          state.security.nativeCommandResults[key] = { ...entry, status: "timed_out",
+            result: nativeCommandOutcome(entry.result || {}, "timed_out", "COMMAND_CONFIRMATION_TIMEOUT"),
+            retentionExpiresAt: new Date(Number(clock()) + nativeCommandReceiptTtlMs).toISOString() };
+        }
       }
     });
+    for (const [key, entry] of Object.entries(hubStore.getSecurity?.()?.nativeCommandResults || {})) {
+      if (entry?.status !== "accepted") continue;
+      const remaining = Date.parse(entry.result.acceptedAt) + nativeCommandConfirmationTimeoutMs - Number(clock());
+      scheduleNativeCommandTimeout(key, Math.max(0, Math.min(remaining, nativeCommandConfirmationTimeoutMs)));
+    }
   }
 
-  function scheduleNativeCommandTimeout(idempotencyHash) {
+  function scheduleNativeCommandTimeout(idempotencyHash, delayMs = nativeCommandConfirmationTimeoutMs) {
     const previous = nativeCommandOutcomeTimers.get(idempotencyHash);
     if (previous) clearTimeout(previous);
     const timer = setTimeout(() => {
       nativeCommandOutcomeTimers.delete(idempotencyHash);
       saveNativeCommandOutcome(idempotencyHash, "timed_out", "COMMAND_CONFIRMATION_TIMEOUT").catch(() => {});
-    }, nativeCommandConfirmationTimeoutMs);
+    }, delayMs);
     timer.unref?.();
     nativeCommandOutcomeTimers.set(idempotencyHash, timer);
   }
