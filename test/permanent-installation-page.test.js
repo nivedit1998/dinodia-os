@@ -522,3 +522,26 @@ test("a real Matter QR from a photo stays local until the installer confirms", a
   assert.deepEqual(JSON.parse(submissions[0].options.body), { schemaVersion: "dinodia.v1", setupPayload: payload });
   assert.equal(page.elements.get("matter-payload").value, "");
 });
+
+test("a typed 11-digit Matter setup code is normalised and sent once; junk is refused before any request", async () => {
+  const sessionId = "66666666-6666-4666-8666-666666666666";
+  const session = { sessionId, protocol: "matter", operationKind: "PAIR_NEW", status: "awaiting_payload",
+    revision: 1, updatedAt: new Date().toISOString(), candidates: [] };
+  const context = validContext();
+  context.protocols.matter = { enabled: true, adapterReady: true };
+  const page = harness({ context, session,
+    seededStorage: { [`dinodia-installation:${context.requestId}:session`]: sessionId },
+    requestHandler: (url) => url.endsWith("/matter-payload")
+      ? response(200, { ...session, status: "commissioning", revision: 2 }) : undefined });
+  await page.flush();
+  const submit = page.elements.get("submit-matter").listeners.get("click");
+  page.elements.get("matter-payload").value = "3497-0112 x332";
+  await submit();
+  assert.equal(page.requests.filter(({ url }) => url.endsWith("/matter-payload")).length, 0);
+  page.elements.get("matter-payload").value = "3497-011-2332";
+  await submit();
+  const submissions = page.requests.filter(({ url }) => url.endsWith("/matter-payload"));
+  assert.equal(submissions.length, 1);
+  assert.deepEqual(JSON.parse(submissions[0].options.body), { schemaVersion: "dinodia.v1", setupPayload: "34970112332" });
+  assert.equal(page.elements.get("matter-payload").value, "");
+});

@@ -745,6 +745,32 @@ test("Matter setup payload accepts one standards-valid bounded code and never re
   assert.equal(f.platformRequests.filter((row) => row.action === "transition").length, 1);
 });
 
+test("Matter setup accepts a valid 11-digit manual code, stores only its digits and never returns it", async (t) => {
+  const f = fixture(); t.after(f.close);
+  const created = await f.service.start(f.principal, { protocol: "matter" }, "commission-matter-manual-0001");
+  f.service.runMatterCommissioning = async () => {};
+  // 3497-011-2332 is the Matter specification's published test vector.
+  const result = await f.service.matterPayload(created.sessionId, f.principal, " 3497-011 2332 ");
+  assert.equal(result.status, "commissioning");
+  assert.equal(JSON.stringify(result).includes("34970112332"), false);
+  assert.equal(f.vaultValues.get(`commissioning.matter.${created.sessionId}`), "34970112332");
+  assert.equal(f.platformRequests.filter((row) => row.action === "transition").length, 1);
+});
+
+test("Matter setup refuses malformed manual codes with no vault, session or Platform effects", async (t) => {
+  const f = fixture(); t.after(f.close);
+  const created = await f.service.start(f.principal, { protocol: "matter" }, "commission-matter-manual-0002");
+  const before = JSON.stringify(f.service.sessions()[created.sessionId]);
+  const transitionsBefore = f.platformRequests.filter((row) => row.action === "transition").length;
+  // Wrong check digit, wrong length, letters, and a leading-zero passcode of zero.
+  for (const code of ["34970112333", "3497011233", "349701123322", "3497011233A", "00000000000", "MT:34970112332"]) {
+    await assert.rejects(f.service.matterPayload(created.sessionId, f.principal, code), { code: "commissioning_request_invalid" }, code);
+  }
+  assert.equal(f.vaultValues.size, 0);
+  assert.equal(JSON.stringify(f.service.sessions()[created.sessionId]), before);
+  assert.equal(f.platformRequests.filter((row) => row.action === "transition").length, transitionsBefore);
+});
+
 test("Matter setup can retry a lost Platform acknowledgement without starting the radio twice", async (t) => {
   const f = fixture(); t.after(f.close);
   const created = await f.service.start(f.principal, { protocol: "matter" }, "commission-matter-ack-retry-01");

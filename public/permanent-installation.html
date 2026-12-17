@@ -148,15 +148,15 @@
       <p id="zigbee-readiness" role="status"></p>
       <p id="matter-readiness" role="status"></p>
       <div id="matter-entry" hidden>
-        <p class="small">Put the device in commissioning mode, then take a clear photo of its Matter QR code or choose a saved photo. You can also paste the QR text starting with MT:.</p>
+        <p class="small">Put the device in commissioning mode, then take a clear photo of its Matter QR code or choose a saved photo. You can also paste the QR text starting with MT:, or type the 11-digit setup code (for example, one shown by another smart-home app).</p>
         <div class="field"><label for="matter-photo">Scan a Matter QR from a photo</label>
           <input id="matter-photo" type="file" accept="image/*" capture="environment">
           <p id="matter-photo-status" class="hint" role="status"></p>
         </div>
-        <label for="matter-payload" class="small"><strong>Matter QR text</strong> (sent only over the secure Dinodia OS connection)</label>
+        <label for="matter-payload" class="small"><strong>Matter QR text or 11-digit setup code</strong> (sent only over the secure Dinodia OS connection)</label>
       </div>
       <div id="matter-entry-row" class="row" hidden>
-        <input id="matter-payload" type="password" autocomplete="off" spellcheck="false" maxlength="255" placeholder="MT:…">
+        <input id="matter-payload" type="password" autocomplete="off" spellcheck="false" maxlength="255" placeholder="MT:… or 11-digit code">
         <button id="submit-matter" class="primary" type="button">Connect device</button>
       </div>
       <div class="row"><button id="cancel" class="quiet" type="button" disabled>Stop searching</button><button id="refresh" class="quiet" type="button">Check again</button></div>

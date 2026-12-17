@@ -619,10 +619,13 @@
     if (location.protocol !== "https:") { showError(new Error("Matter setup codes are accepted only through the verified secure Dinodia OS address. Reopen this assigned work using secure access.")); return; }
     if (state.busy || !canEnterMatterCode()) return;
     const setupPayload = $("matter-payload").value.trim();
-    if (setupPayload.length < 20 || setupPayload.length > 255 || !/^MT:[0-9A-Z.*-]+$/i.test(setupPayload)) { showError(new Error("Scan the Matter QR or paste its text beginning with MT:.")); return; }
+    const manualDigits = setupPayload.replace(/[\s-]/g, "");
+    const looksLikeQr = setupPayload.length >= 20 && setupPayload.length <= 255 && /^MT:[0-9A-Z.*-]+$/i.test(setupPayload);
+    const looksLikeManual = /^(?:\d{11}|\d{21})$/.test(manualDigits) && !/[^\d\s-]/.test(setupPayload);
+    if (!looksLikeQr && !looksLikeManual) { showError(new Error("Scan the Matter QR, paste its text beginning with MT:, or enter the 11-digit setup code.")); return; }
     setBusy(true); clearError();
     try {
-      const session = await post(`/_dinodia/installer/commissioning/sessions/${encodeURIComponent(state.session.sessionId)}/matter-payload`, { schemaVersion: "dinodia.v1", setupPayload });
+      const session = await post(`/_dinodia/installer/commissioning/sessions/${encodeURIComponent(state.session.sessionId)}/matter-payload`, { schemaVersion: "dinodia.v1", setupPayload: looksLikeManual ? manualDigits : setupPayload });
       $("matter-payload").value = ""; render(session);
     } catch (error) {
       if (!error.statusCode || error.statusCode >= 500 || error.statusCode === 409) await refresh().catch(() => {});

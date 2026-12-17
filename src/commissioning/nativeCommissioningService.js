@@ -3,7 +3,7 @@ const { isBarePlaceholder } = require("./barePlaceholder");
 const { describeKind } = require("./deviceKind");
 const { PROPERTY_ANALYTICS_CATEGORIES } = require("../analytics/categoryPolicies");
 const { isDeepStrictEqual } = require('node:util');
-const { QrPairingCodeCodec, isValidPasscode, MATTER_QR_CODE_SINGLE_PAYLOAD_MAX_LENGTH } = require("@matter/types");
+const { normalizeMatterSetupCode } = require("./matterSetupCode");
 const { buildPublicCommissioningCatalogue } = require("./publicDeviceCatalogue");
 const { buildLogicalCommissioningProposal } = require('./logicalDeviceCatalogue');
 const digest = (value) => crypto.createHash("sha256").update(String(value), "utf8").digest("hex");
@@ -849,16 +849,13 @@ class NativeCommissioningService {
     return this.exclusive(async () => {
       const { session } = await this.requireSession(sessionId, principal);
       if (session.protocol !== "matter" || !["awaiting_payload", "interrupted"].includes(session.status) || session.matterPayloadSubmittedAt) fail(SAFE_ERROR.conflict, 409, "This Matter attempt already has setup material; cancel it and start a new session to recover", "matter_payload_already_submitted");
-      if (typeof encoded !== "string" || encoded.length < 20 || encoded.length > MATTER_QR_CODE_SINGLE_PAYLOAD_MAX_LENGTH || !/^MT:[0-9A-Z.*-]+$/iu.test(encoded)) fail(SAFE_ERROR.invalid, 400, "Scan a valid Matter setup QR code");
-      let decoded;
-      try { decoded = QrPairingCodeCodec.decode(encoded, true); } catch { fail(SAFE_ERROR.invalid, 400, "This QR code is not a valid Matter commissioning code"); }
-      if (!Array.isArray(decoded) || decoded.length !== 1 || !isValidPasscode(Number(decoded[0]?.passcode))
-        || !Number.isInteger(Number(decoded[0]?.discriminator)) || Number(decoded[0].discriminator) < 0 || Number(decoded[0].discriminator) > 4095) fail(SAFE_ERROR.invalid, 400, "This QR code does not contain one supported Matter setup payload");
+      const setup = normalizeMatterSetupCode(encoded);
+      if (!setup) fail(SAFE_ERROR.invalid, 400, "Enter the Matter setup QR text starting with MT: or the 11-digit setup code");
       // A lost Platform acknowledgement must leave the local session able to
       // retry without retaining the code or pretending that the radio started.
       await this.platform("transition", session, { status: "ADVERTISING" });
       await this.save(session);
-      await this.vault.set(`commissioning.matter.${session.sessionId}`, encoded);
+      await this.vault.set(`commissioning.matter.${session.sessionId}`, setup.code);
       session.matterPayloadSubmittedAt = new Date(this.clock()).toISOString();
       session.radioOperationInFlight = true;
       session.status = "commissioning"; this.append(session, "matter_payload_accepted"); await this.save(session);
