@@ -1,6 +1,6 @@
 {
   "name": "dinodia-os",
-  "version": "2.0.20",
+  "version": "2.0.21",
   "private": true,
   "description": "A small, dependable smart-home hub for Raspberry Pi 4.",
   "license": "UNLICENSED",
