@@ -924,6 +924,39 @@ test("a new stream-reconciliation marker acknowledges the durably applied config
   );
 });
 
+test("reserved first installation can publish LAN readiness without synchronizing Home data", async () => {
+  const serial = "DINODIA-FIRST-ENDPOINT-HUB";
+  const hubInstallId = "33333333-3333-4333-8333-333333333333";
+  const fixture = await pairingFixture({ serial, hubInstallId });
+  try {
+    const { store, vault } = fixture;
+    const requests = [];
+    let allowed = false;
+    const pairing = new PlatformPairing({ store, vault, apiUrl: "https://platform.test", serial,
+      logger: { error() {}, warn() {} }, fetchImpl: async (url, options) => {
+        const route = new URL(url).pathname;
+        requests.push(route);
+        if (route.endsWith("/token-state")) return { ok: true, async json() {
+          return { hubInstallId, installationSyncMode: "UNAVAILABLE", installationEndpointBootstrapAllowed: allowed };
+        } };
+        if (route.endsWith("/heartbeat")) {
+          const { lanEndpoint } = JSON.parse(options.body);
+          return { ok: true, async json() { return { lanEndpoint }; } };
+        }
+        throw new Error("Unexpected sync or credential request");
+      },
+    });
+    await pairing.syncNow();
+    assert.deepEqual(requests, ["/api/hub-agent/token-state"]);
+    allowed = true;
+    pairing.nextRetryAt = 0;
+    await pairing.syncNow();
+    assert.deepEqual(requests.slice(1), ["/api/hub-agent/token-state", "/api/hub-agent/v2/heartbeat"]);
+    assert.equal(store.getSyncOutbox().lastErrorCode, "hub_sync_authority_changed");
+    pairing.stop();
+  } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
+});
+
 test("restricted installation bootstrap never requests a full Home configuration refresh", async () => {
   const serial = "DINODIA-CONFIG-REFRESH-BOOTSTRAP-HUB";
   const hubInstallId = "33333333-3333-4333-8333-333333333333";

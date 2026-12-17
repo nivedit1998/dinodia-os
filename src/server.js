@@ -2172,6 +2172,8 @@ function nativeDeviceView(principal, device) {
     return result;
   }
 
+  let cloudflareSetupInFlight = false;
+
   async function handleApi(req, res, url) {
     const pathname = url.pathname;
     const token = bearerToken(req) || browserOperatorToken(req);
@@ -4000,9 +4002,28 @@ function nativeDeviceView(principal, device) {
       if (body.action === "quick" && runtimeConfig.nodeEnv === "production") return json(res, 410, { error: "Quick tunnels are disabled in production", errorCode: "quick_tunnel_disabled" });
       if (body.action === "quick") return json(res, 200, await cloudflare.startQuick());
       if (body.action === "disconnect") return json(res, 200, await cloudflare.disconnect());
-      if (body.action === "setup") {
-        if (runtimeConfig.nodeEnv === "production") return json(res, 410, { error: "Production does not create or route replacement tunnels. Use Reconnect existing tunnel to check this hub's exact signed reservation.", errorCode: "cloudflare_setup_retired" });
-        return json(res, 200, await cloudflare.beginSetup({ tunnelName: body.tunnelName, hostname: body.hostname }));
+      if (body.action === "setup" || body.action === "finish") {
+        if (runtimeConfig.nodeEnv === "production" && (!localSetupHostAllowed(req) || !operatorPrincipal?.scope?.includes("os:admin"))) {
+          return json(res, 403, { error: "First-time tunnel setup requires an authorized operator on the Home network", errorCode: "cloudflare_setup_forbidden" });
+        }
+        if (cloudflareSetupInFlight) return json(res, 409, { error: "Tunnel setup is already running", errorCode: "cloudflare_setup_busy" });
+        cloudflareSetupInFlight = true;
+        try {
+          if (body.action === "setup") {
+            return json(res, 200, await cloudflare.beginSetup({ tunnelName: body.tunnelName, hostname: body.hostname }));
+          }
+          const result = await cloudflare.finishSetup();
+          if (runtimeConfig.nodeEnv === "production" && !result.connected) return json(res, 200, result);
+          try { return json(res, 200, await reportCloudflareVerification(result)); }
+          catch (error) {
+            await cloudflare.markPlatformVerification({ state: "PLATFORM_REPORT_FAILED", error: "Platform CloudURL verification is pending" });
+            throw error;
+          }
+        } catch (error) {
+          return json(res, Number(error?.statusCode) || 409, { error: "The reserved tunnel setup could not complete", errorCode: String(error?.code || "cloudflare_setup_failed").slice(0, 80) });
+        } finally {
+          cloudflareSetupInFlight = false;
+        }
       }
       if (body.action === "reconnect-existing") {
         if (runtimeConfig.nodeEnv !== "production") return json(res, 409, { error: "Existing installation recovery is available only for the paired production tunnel", errorCode: "cloudflare_recovery_unavailable" });
@@ -4027,16 +4048,6 @@ function nativeDeviceView(principal, device) {
         try { return json(res, 200, await reportCloudflareVerification(result, { reverifyChallenge: true })); }
         catch (error) {
           await cloudflare.markPlatformVerification({ state: "PLATFORM_REPORT_FAILED", error: error.message || "Independent Platform CloudURL verification failed" }).catch(() => {});
-          throw error;
-        }
-      }
-      if (body.action === "finish") {
-        if (runtimeConfig.nodeEnv === "production") return json(res, 410, { error: "Production setup cannot create or route tunnels. Use Reconnect existing tunnel for this installation.", errorCode: "cloudflare_setup_retired" });
-        const result = await cloudflare.finishSetup();
-        try {
-          return json(res, 200, await reportCloudflareVerification(result));
-        } catch (error) {
-          await cloudflare.markPlatformVerification({ state: "PLATFORM_REPORT_FAILED", error: error.message || "Platform CloudURL verification failed" }).catch(() => {});
           throw error;
         }
       }
@@ -4122,7 +4133,9 @@ function nativeDeviceView(principal, device) {
     let reservationToken = cloudflare.reservationToken();
     if (runtimeConfig.nodeEnv === "production" && pairing.getCloudflareReservation) {
       const reservation = await pairing.getCloudflareReservation();
-      if (String(reservation.reservedHostname || "") !== String(result.hostname || "") || String(reservation.reservedTunnelName || "") !== String(result.tunnelName || "")
+      if (!reservation.tunnelId && reservation.firstInstallAllowed === true) {
+        await cloudflare.verifyFirstInstallConnector(result);
+      } else if (String(reservation.reservedHostname || "") !== String(result.hostname || "") || String(reservation.reservedTunnelName || "") !== String(result.tunnelName || "")
         || String(reservation.tunnelId || "") !== String(result.tunnelId || "")) throw Object.assign(new Error("The installation Cloudflare reservation does not match the paired tunnel"), { code: "cloudflare_reservation_identity_mismatch" });
       reservationToken = await cloudflare.setReservationToken(reservation.reservationToken);
     }

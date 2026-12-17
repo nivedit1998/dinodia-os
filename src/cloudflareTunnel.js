@@ -155,8 +155,39 @@ class CloudflareTunnel {
     return { tunnelId, tunnelName, hostname, reservationToken: String(current.reservationToken || "") };
   }
 
+  async firstInstallReservation() {
+    const reservation = await this.reservationProvider?.();
+    const hostname = safeHostname(reservation?.reservedHostname);
+    const tunnelName = String(reservation?.reservedTunnelName || "");
+    const token = String(reservation?.reservationToken || "");
+    if (reservation?.firstInstallAllowed !== true || reservation.tunnelId
+      || !hostname || !isDinodiaCloudHostname(hostname) || !/^[a-z0-9][a-z0-9 ._-]{1,62}$/i.test(tunnelName)
+      || !/^[A-Za-z0-9_-]{32,256}$/.test(token)) {
+      throw Object.assign(new Error("A current first-install tunnel reservation is required"), { code: "cloudflare_setup_retired" });
+    }
+    return { hostname, tunnelName, token };
+  }
+
+  firstInstallPending() {
+    return Boolean(this.vault?.get?.("cloudflare.firstInstallReservation"));
+  }
+
+  async verifyFirstInstallConnector(settings, reservation) {
+    const current = reservation || await this.firstInstallReservation();
+    if (this.vault?.get?.("cloudflare.firstInstallReservation") !== current.token
+      || settings.hostname !== current.hostname || settings.tunnelName !== current.tunnelName
+      || !this.localConnectorIdentityVerified({ ...settings, mode: "local" })) {
+      throw Object.assign(new Error("The staged first-install connector does not match the current reservation"), { code: "cloudflare_reservation_identity_mismatch" });
+    }
+    return current;
+  }
+
   async verifyCurrentReservation(settings = this.settings(), reservation = null) {
-    const current = await this.currentReservedIdentity(reservation);
+    const signed = reservation || await this.reservationProvider?.();
+    if (this.firstInstallPending() && signed?.firstInstallAllowed === true && !signed.tunnelId) {
+      return this.verifyFirstInstallConnector(settings);
+    }
+    const current = await this.currentReservedIdentity(signed);
     if (settings.tunnelId !== current.tunnelId || settings.tunnelName !== current.tunnelName || safeHostname(settings.hostname) !== current.hostname) {
       throw Object.assign(new Error("The saved tunnel does not match this installation's current signed reservation"), { code: "cloudflare_reservation_identity_mismatch" });
     }
@@ -211,7 +242,20 @@ class CloudflareTunnel {
   }
 
   async beginSetup({ tunnelName, hostname, reservationToken = "" } = {}) {
-    if (this.nodeEnv === "production") throw Object.assign(new Error("Production setup cannot create or route a tunnel. Use recovery for this installation's exact existing signed reservation."), { code: "cloudflare_setup_retired" });
+    if (this.nodeEnv === "production") {
+      const current = await this.firstInstallReservation();
+      const state = this.settings();
+      const previous = this.vault?.get?.("cloudflare.firstInstallReservation");
+      const fresh = state.mode === "disabled" && state.recoveryIntent === "unconfigured" && !state.tunnelId;
+      const interrupted = state.mode === "disabled" && state.recoveryIntent === "ambiguous" && previous === current.token;
+      if (!this.vault || this.loginProcess || (!fresh && !interrupted) || (previous && previous !== current.token)) {
+        throw Object.assign(new Error("Only the reserved first installation can start tunnel setup"), { code: "cloudflare_setup_retired" });
+      }
+      tunnelName = current.tunnelName;
+      hostname = current.hostname;
+      reservationToken = current.token;
+      await this.vault.set("cloudflare.firstInstallReservation", current.token);
+    }
     const stored = this.store?.getCloudflare?.() || {};
     if (stored.recoveryIntent === "held" || stored.explicitHoldAt) throw Object.assign(new Error("Secure access is deliberately on hold; clear the hold through the separate authorized maintenance action"), { code: "cloudflare_recovery_held" });
     const cleanHostname = safeHostname(hostname);
@@ -302,7 +346,18 @@ class CloudflareTunnel {
   }
 
   async finishSetup() {
-    if (this.nodeEnv === "production") throw Object.assign(new Error("Production setup cannot create or route a tunnel. Reconnect the exact existing signed reservation instead."), { code: "cloudflare_setup_retired" });
+    if (this.nodeEnv === "production") {
+      const current = await this.firstInstallReservation();
+      const settings = this.settings();
+      if (settings.mode === "local") {
+        await this.verifyFirstInstallConnector(settings, current);
+      } else if (settings.mode !== "disabled"
+        || this.vault?.get?.("cloudflare.firstInstallReservation") !== current.token
+        || this.setup.hostname !== current.hostname || this.setup.tunnelName !== current.tunnelName
+        || this.setup.reservationToken !== current.token) {
+        throw Object.assign(new Error("First-install authorization does not match the signed tunnel reservation"), { code: "cloudflare_setup_retired" });
+      }
+    }
     const currentIntent = this.store?.getCloudflare?.() || {};
     if (currentIntent.recoveryIntent === "held" || currentIntent.explicitHoldAt) throw Object.assign(new Error("Secure access is deliberately on hold; setup cannot override the maintenance hold"), { code: "cloudflare_recovery_held" });
     if (this.setup.state === "authorizing" || this.loginProcess) throw new Error("Finish authorization in the Cloudflare browser tab first, then try again");
@@ -350,7 +405,15 @@ class CloudflareTunnel {
     const configPath = path.join(this.cloudflareHome, "config.yml");
     const config = [`tunnel: ${tunnelId}`, `credentials-file: ${credentialPath}`, "ingress:", `  - hostname: ${hostname}`, `    service: ${this.origin}`, "  - service: http_status:404", ""].join("\n");
     await fsp.writeFile(configPath, config, { mode: 0o600 });
-    if (!retryExisting) await this.runCommand(["tunnel", "route", "dns", tunnelName, hostname]);
+    if (!retryExisting) {
+      if (this.nodeEnv === "production") {
+        const current = await this.firstInstallReservation();
+        if (current.hostname !== hostname || current.tunnelName !== tunnelName || current.token !== this.setup.reservationToken) {
+          throw Object.assign(new Error("The first-install reservation changed before DNS setup"), { code: "cloudflare_reservation_identity_mismatch" });
+        }
+      }
+      await this.runCommand(["tunnel", "route", "dns", tunnelName, hostname]);
+    }
     // The account-wide browser certificate is only needed to create the named
     // tunnel. Never retain it as a long-lived hub secret.
     await fsp.rm(path.join(this.cloudflareHome, ".cloudflared", "cert.pem"), { force: true });
@@ -367,6 +430,9 @@ class CloudflareTunnel {
     const platformVerification = { state: nextState, error: error ? String(error).replace(/https?:\/\/\S+/gi, "[redacted-url]").slice(0, 160) : null, ...details, ...(verifiedAt ? { verifiedAt } : {}), updatedAt: new Date(this.clock()).toISOString() };
     if (this.store) await this.store.saveCloudflare({ platformVerification });
     this.observeStatus();
+    if (nextState === "PLATFORM_VERIFIED" && this.firstInstallPending()) {
+      await this.vault.set("cloudflare.firstInstallReservation", "");
+    }
     return this.status();
   }
 
@@ -640,8 +706,10 @@ class CloudflareTunnel {
     const secureAccessVerified = platformVerification.fresh && this.connected && this.transport.originState === "HEALTHY";
     const { reservationToken: _reservationToken, ...safeSetup } = this.setup;
     const recoveryIntent = settings.recoveryIntent;
+    const initialSetup = this.nodeEnv === "production" && this.store?.getPlatform?.()?.paired === true
+      && recoveryIntent !== "held" && (recoveryIntent === "unconfigured" || this.firstInstallPending());
     const recoveryState = recoveryIntent === "held" ? "HELD"
-      : recoveryIntent === "ambiguous" ? "RECONNECT_REQUIRED"
+      : recoveryIntent === "ambiguous" ? initialSetup ? "UNCONFIGURED" : "RECONNECT_REQUIRED"
         : recoveryIntent === "unconfigured" ? "UNCONFIGURED"
           : secureAccessVerified ? "READY"
             : settings.mode === "local" && isPermanentRecoveryIdentityFailure({ code: this.lastError }) ? "RECONNECT_REQUIRED"
@@ -649,7 +717,8 @@ class CloudflareTunnel {
                 : settings.mode === "local" ? "RECONNECTING" : settings.mode === "disabled" ? "UNAVAILABLE" : "RECONNECTING";
     return {
       configured: settings.mode !== "disabled",
-      setupAllowed: this.nodeEnv !== "production" && settings.recoveryIntent !== "held",
+      setupAllowed: recoveryIntent !== "held" && (this.nodeEnv !== "production" || initialSetup),
+      initialSetup,
       mode: settings.mode,
       running: Boolean(this.process),
       connected: this.connected,

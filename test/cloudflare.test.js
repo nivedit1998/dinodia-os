@@ -256,7 +256,7 @@ test("production tunnel setup cannot silently create or route a replacement tunn
   } finally { await tunnel.stop(); await fs.rm(directory, { recursive: true, force: true }); }
 });
 
-test("local Cloudflare setup authorizes, creates, routes, and starts a tunnel", async () => {
+async function fakeCloudflare() {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), "dinodia-cloudflare-local-"));
   const binary = path.join(directory, "fake-cloudflared");
   await fs.writeFile(binary, `#!/usr/bin/env node
@@ -273,6 +273,59 @@ if (args[0] === "tunnel" && args[1] === "create") { fs.writeFileSync(state, args
 if (args[0] === "tunnel" && args[1] === "route") process.exit(0);
 if (args[0] === "tunnel" && args[1] === "--no-autoupdate") setInterval(() => {}, 1000);
 `, { mode: 0o700 });
+  return { directory, binary };
+}
+
+test("reserved first-install creation uses the Platform identity and survives restart before verification", async () => {
+  const { directory, binary } = await fakeCloudflare();
+  const state = { mode: "disabled" };
+  const secrets = new Map();
+  const store = { getPlatform: () => ({ paired: true }), getCloudflare: () => state, saveCloudflare: async (patch) => Object.assign(state, patch) };
+  const vault = { get: (key) => secrets.get(key), set: async (key, value) => secrets.set(key, value) };
+  const makeTunnel = () => new CloudflareTunnel({ dataDir: directory, binary, nodeEnv: "production", store, vault });
+  let reservation = {
+    firstInstallAllowed: true, tunnelId: null, reservedTunnelName: "dinodia-din-home-002",
+    reservedHostname: "dinodia-din-home-002.dinodiasmartliving.com", reservationToken: "R".repeat(48),
+  };
+  const tunnel = makeTunnel();
+  const restarted = makeTunnel();
+  try {
+    tunnel.setReservationProvider(async () => reservation);
+    assert.equal(tunnel.status().setupAllowed, true);
+    await tunnel.beginSetup({ tunnelName: "unrelated", hostname: "unrelated.dinodiasmartliving.com", reservationToken: "X".repeat(48) });
+    for (let attempt = 0; attempt < 100 && tunnel.status().setup.state === "authorizing"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    assert.equal(tunnel.status().setup.state, "authorized");
+    const originalReservation = reservation;
+    reservation = { ...reservation, reservationToken: "S".repeat(48) };
+    await assert.rejects(() => tunnel.finishSetup(), { code: "cloudflare_setup_retired" });
+    reservation = originalReservation;
+    await tunnel.finishSetup();
+    assert.equal(state.hostname, reservation.reservedHostname);
+    assert.equal(state.tunnelName, reservation.reservedTunnelName);
+    assert.equal(tunnel.firstInstallPending(), true);
+    await assert.rejects(fs.access(path.join(directory, "cloudflared", ".cloudflared", "cert.pem")), { code: "ENOENT" });
+    await tunnel.stop();
+
+    restarted.setReservationProvider(async () => reservation);
+    await restarted.start();
+    assert.equal(restarted.status().running, true);
+    await restarted.verifyFirstInstallConnector(restarted.status());
+    reservation = { ...reservation, firstInstallAllowed: false, tunnelId: state.tunnelId };
+    await restarted.markPlatformVerification({ state: "PLATFORM_VERIFIED" });
+    assert.equal(restarted.firstInstallPending(), false);
+    assert.equal(restarted.status().setupAllowed, false);
+    await assert.rejects(() => restarted.beginSetup(), { code: "cloudflare_setup_retired" });
+  } finally {
+    await tunnel.stop();
+    await restarted.stop();
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("local Cloudflare setup authorizes, creates, routes, and starts a tunnel", async () => {
+  const { directory, binary } = await fakeCloudflare();
   const stored = { mode: "disabled", hostname: "", token: "" };
   const store = { getCloudflare: () => ({ ...stored }), saveCloudflare: async (value) => Object.assign(stored, value) };
   const tunnel = new CloudflareTunnel({ binary, dataDir: directory, origin: "http://127.0.0.1:8123", store, vault: { get: () => null, set: async () => {}, clear: async () => {} }, logger: { error() {} } });

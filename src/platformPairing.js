@@ -888,6 +888,12 @@ class PlatformPairing {
       }
       this.updateObservationStamp = typeof result.updateObservationStamp === "string" && result.updateObservationStamp.length <= 128 ? result.updateObservationStamp : null;
       if (installationSyncMode === "UNAVAILABLE") {
+        // The assigned first installation needs a signed LAN endpoint before staff
+        // can set up remote access. The heartbeat grants no inventory or sync authority.
+        if (result.installationEndpointBootstrapAllowed === true
+          && (this.pendingEndpointHeartbeat || this.clock() - this.lastHeartbeatAt >= this.heartbeatIntervalMs)) {
+          await this.publishSignedHeartbeat(nativeIdentity);
+        }
         throw Object.assign(new Error("Platform has not granted current synchronization authority to this installation"), { code: "hub_sync_authority_changed" });
       }
       const serverAcceptedSequence = Number(result.syncAcceptedSequence ?? 0);
