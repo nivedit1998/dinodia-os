@@ -890,9 +890,20 @@ class PlatformPairing {
       if (installationSyncMode === "UNAVAILABLE") {
         // The assigned first installation needs a signed LAN endpoint before staff
         // can set up remote access. The heartbeat grants no inventory or sync authority.
-        if (result.installationEndpointBootstrapAllowed === true
-          && (this.pendingEndpointHeartbeat || this.clock() - this.lastHeartbeatAt >= this.heartbeatIntervalMs)) {
-          await this.publishSignedHeartbeat(nativeIdentity);
+        if (result.installationEndpointBootstrapAllowed === true) {
+          const reportedHomeId = typeof result.homeId === "string" ? result.homeId : "";
+          const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+          if (!uuid.test(reportedHubInstallId) || !uuid.test(reportedHomeId)
+            || (platform.hubInstallId && platform.hubInstallId !== reportedHubInstallId)
+            || (platform.homeId && platform.homeId !== reportedHomeId)) {
+            throw Object.assign(new Error("Platform returned a missing or conflicting first-install binding"), { code: "hub_installation_id_changed" });
+          }
+          if (!platform.hubInstallId || !platform.homeId) {
+            await this.store.savePlatform({ hubInstallId: reportedHubInstallId, homeId: reportedHomeId });
+          }
+          if (this.pendingEndpointHeartbeat || this.clock() - this.lastHeartbeatAt >= this.heartbeatIntervalMs) {
+            await this.publishSignedHeartbeat(nativeIdentity);
+          }
         }
         throw Object.assign(new Error("Platform has not granted current synchronization authority to this installation"), { code: "hub_sync_authority_changed" });
       }

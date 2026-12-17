@@ -930,14 +930,17 @@ test("reserved first installation can publish LAN readiness without synchronizin
   const fixture = await pairingFixture({ serial, hubInstallId });
   try {
     const { store, vault } = fixture;
+    const homeId = "44444444-4444-4444-8444-444444444444";
+    await store.savePlatform({ hubInstallId: null, homeId: null });
     const requests = [];
     let allowed = false;
+    let reportedHome = homeId;
     const pairing = new PlatformPairing({ store, vault, apiUrl: "https://platform.test", serial,
       logger: { error() {}, warn() {} }, fetchImpl: async (url, options) => {
         const route = new URL(url).pathname;
         requests.push(route);
         if (route.endsWith("/token-state")) return { ok: true, async json() {
-          return { hubInstallId, installationSyncMode: "UNAVAILABLE", installationEndpointBootstrapAllowed: allowed };
+          return { hubInstallId, homeId: reportedHome, installationSyncMode: "UNAVAILABLE", installationEndpointBootstrapAllowed: allowed };
         } };
         if (route.endsWith("/heartbeat")) {
           const { lanEndpoint } = JSON.parse(options.body);
@@ -948,11 +951,19 @@ test("reserved first installation can publish LAN readiness without synchronizin
     });
     await pairing.syncNow();
     assert.deepEqual(requests, ["/api/hub-agent/token-state"]);
+    assert.equal(store.getPlatform().hubInstallId, null);
     allowed = true;
     pairing.nextRetryAt = 0;
     await pairing.syncNow();
     assert.deepEqual(requests.slice(1), ["/api/hub-agent/token-state", "/api/hub-agent/v2/heartbeat"]);
+    assert.equal(store.getPlatform().hubInstallId, hubInstallId);
+    assert.equal(store.getPlatform().homeId, homeId);
     assert.equal(store.getSyncOutbox().lastErrorCode, "hub_sync_authority_changed");
+    reportedHome = "55555555-5555-4555-8555-555555555555";
+    pairing.nextRetryAt = 0;
+    await pairing.syncNow();
+    assert.equal(store.getPlatform().homeId, homeId);
+    assert.equal(store.getSyncOutbox().lastErrorCode, "hub_installation_id_changed");
     pairing.stop();
   } finally { await fs.rm(fixture.directory, { recursive: true, force: true }); }
 });
