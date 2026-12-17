@@ -854,7 +854,14 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     assert.equal(hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length, beforeImpossibleTimestamp, "invalid command time must create no dispatch event");
     const accepted = await send(command);
     assert.equal(accepted.response.status, 202, JSON.stringify(accepted.body));
-    assert.equal(accepted.body.status, "applied", "the virtual adapter's versioned matching observation completes the receipt");
+    // Settings are answered once claimed; the dispatch and its matching observation settle the receipt after.
+    assert.ok(["accepted", "applied"].includes(accepted.body.status), JSON.stringify(accepted.body));
+    let settledReceipt = accepted.body;
+    for (let attempt = 0; attempt < 50 && settledReceipt.status !== "applied"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      settledReceipt = (await request(base, `/api/dinodia/v1/commands/${command.commandId}`, { headers })).body;
+    }
+    assert.equal(settledReceipt.status, "applied", "the virtual adapter's versioned matching observation completes the receipt");
     assert.equal(hub.store.getDevice(deviceId).entities[`${deviceId}:0:state`].state, "ON");
     const streamedCommand = await websocketMessageMatching(nativeSocket, (item) => item.data?.commandId === command.commandId);
     assert.equal(streamedCommand.homeId, "home-command");
@@ -1104,8 +1111,9 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     const queuedRequest = send(queuedCommand);
     await dispatchClaimSaved;
     const claimOnlyReceipt = await request(base, `/api/dinodia/v1/commands/${encodeURIComponent(queuedCommand.commandId)}`, { headers });
-    assert.equal(claimOnlyReceipt.response.status, 503, "a dispatch claim is not reported as acceptance");
-    assert.equal(claimOnlyReceipt.body.error.code, "CONTROL_UNAVAILABLE");
+    // A setting's claim is answered as accepted; its final authority check still runs before any dispatch.
+    assert.equal(claimOnlyReceipt.response.status, 200, JSON.stringify(claimOnlyReceipt.body));
+    assert.equal(claimOnlyReceipt.body.status, "accepted");
     await hub.store.upsertDevice({
       ...currentDevice,
       entities: {
@@ -1119,8 +1127,15 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     releaseQueuedCommand();
     const queuedDenied = await queuedRequest;
     restoreSaveSecurity();
-    assert.equal(queuedDenied.response.status, 409, JSON.stringify(queuedDenied.body));
-    assert.equal(queuedDenied.body.error.code, "CATALOG_REVISION_MISMATCH");
+    assert.equal(queuedDenied.response.status, 202, JSON.stringify(queuedDenied.body));
+    assert.equal(queuedDenied.body.status, "accepted");
+    let queuedReceipt = queuedDenied.body;
+    for (let attempt = 0; attempt < 50 && queuedReceipt.status === "accepted"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      queuedReceipt = (await request(base, `/api/dinodia/v1/commands/${encodeURIComponent(queuedCommand.commandId)}`, { headers })).body;
+    }
+    assert.equal(queuedReceipt.status, "failed", JSON.stringify(queuedReceipt));
+    assert.equal(queuedReceipt.errorCode, "AUTHORITY_CHANGED_BEFORE_DISPATCH");
     assert.equal(hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length, beforeReadOnlyProbe, "a control made read-only while its dispatch claim was being persisted has no event");
     assert.equal(hub.store.getDevice(deviceId).entities[`${deviceId}:0:state`].state, "ON", "a control made read-only while queued has no fake-device effect");
     const queuedRetry = await send(queuedCommand);
@@ -1179,8 +1194,14 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     releaseRemovedControlGate();
     const removedControlDenied = await removedControlRequest;
     restoreSaveSecurity();
-    assert.equal(removedControlDenied.response.status, 409, JSON.stringify(removedControlDenied.body));
-    assert.equal(removedControlDenied.body.error.code, "CATALOG_REVISION_MISMATCH");
+    assert.equal(removedControlDenied.response.status, 202, JSON.stringify(removedControlDenied.body));
+    let removedReceipt = removedControlDenied.body;
+    for (let attempt = 0; attempt < 50 && removedReceipt.status === "accepted"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      removedReceipt = (await request(base, `/api/dinodia/v1/commands/${encodeURIComponent(removedControlCommand.commandId)}`, { headers })).body;
+    }
+    assert.equal(removedReceipt.status, "failed", JSON.stringify(removedReceipt));
+    assert.equal(removedReceipt.errorCode, "AUTHORITY_CHANGED_BEFORE_DISPATCH");
     assert.equal(hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length, beforeRemovedControlProbe, "a control removed while queued has no device-command event");
     assert.equal(hub.store.getDevice(deviceId).entities[powerEntityKey], undefined, "the queued removal remains in force after denial");
     const catalogAfterRemoval = await request(base, "/api/dinodia/v1/devices", { headers });
@@ -1227,6 +1248,12 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     assert.deepEqual(concurrentResults.map((item) => item.response.status).sort(), [202, 409], "serialized commands sharing an ID elect exactly one operation");
     const winnerIndex = concurrentResults.findIndex((item) => item.response.status === 202);
     assert.equal(concurrentResults[1 - winnerIndex].body.error.code, "IDEMPOTENCY_CONFLICT");
+    // The winner was answered on claim; let its background dispatch settle before counting effects.
+    for (let stable = 0, last = -1, attempt = 0; stable < 5 && attempt < 150; attempt += 1) {
+      const count = hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length;
+      stable = count === last && count > beforeConcurrentDispatch ? stable + 1 : 0; last = count;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     assert.equal(hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length, beforeConcurrentDispatch + 1, "concurrent conflicting command IDs cause exactly one device effect");
     assert.equal(hub.store.getDevice(deviceId).entities[`${deviceId}:0:state`].state, concurrentCommands[winnerIndex].value ? "ON" : "OFF", "the virtual device matches the sole accepted concurrent operation");
 
@@ -1237,15 +1264,28 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     const beforeFailedCommandEffects = hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length;
     hub.store.updateEntity = async () => { throw Object.assign(new Error("controlled virtual adapter rejection"), { code: "controlled_rejection", statusCode: 409 }); };
     const failedCommand = { ...command, commandId: "command-native-definite-failure", controlId: outcomePower.controlId, descriptorRevision: outcomeDevice.descriptorRevision, idempotencyKey: "native-command-definite-failure-0001", value: true };
+    // Settings are answered on claim: read the receipt until the background dispatch settles it.
+    const settleCommandReceipt = async (commandId, done) => {
+      let body;
+      for (let attempt = 0; attempt < 50; attempt += 1) {
+        body = (await request(base, `/api/dinodia/v1/commands/${encodeURIComponent(commandId)}`, { headers })).body;
+        if (done(body)) return body;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      return body;
+    };
     const failedOutcome = await send(failedCommand);
-    hub.store.updateEntity = originalUpdateEntity;
     assert.equal(failedOutcome.response.status, 202);
-    assert.equal(failedOutcome.body.status, "failed", "a known pre-effect adapter rejection becomes a durable failed receipt");
+    const failedReceipt = await settleCommandReceipt(failedCommand.commandId, (body) => body?.status !== "accepted");
+    hub.store.updateEntity = originalUpdateEntity;
+    assert.equal(failedReceipt.status, "failed", "a known pre-effect adapter rejection becomes a durable failed receipt");
     assert.equal(hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length, beforeFailedCommandEffects, "known adapter rejection has no command effect");
 
     const timeoutCommand = { ...command, commandId: "command-native-confirmation-timeout", controlId: outcomePower.controlId, descriptorRevision: outcomeDevice.descriptorRevision, idempotencyKey: "native-command-confirmation-timeout-0001", value: false };
     hub.store.updateEntity = async (id, entityId, patch) => originalUpdateEntity(id, entityId, { ...patch, state: "ON" });
     const pendingOutcome = await send(timeoutCommand);
+    await settleCommandReceipt(timeoutCommand.commandId, () => Object.values(hub.store.getSecurity().nativeCommandResults)
+      .some((entry) => entry.result?.commandId === timeoutCommand.commandId && entry.status !== "dispatching"));
     hub.store.updateEntity = originalUpdateEntity;
     assert.equal(pendingOutcome.response.status, 202);
     assert.equal(pendingOutcome.body.status, "accepted", "a mismatching observation does not imply application");
@@ -1265,9 +1305,10 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     const stalledCommand = { ...command, commandId: "command-native-stalled-dispatch", controlId: outcomePower.controlId, descriptorRevision: outcomeDevice.descriptorRevision, idempotencyKey: "native-command-stalled-dispatch-0001", value: true };
     hub.store.updateEntity = () => new Promise(() => {});
     const stalled = await send(stalledCommand);
-    hub.store.updateEntity = originalUpdateEntity;
     assert.equal(stalled.response.status, 202);
-    assert.equal(stalled.body.status, "uncertain", "a stalled adapter dispatch becomes an explicit uncertain receipt");
+    const stalledReceipt = await settleCommandReceipt(stalledCommand.commandId, (body) => body?.status !== "accepted");
+    hub.store.updateEntity = originalUpdateEntity;
+    assert.equal(stalledReceipt.status, "uncertain", "a stalled adapter dispatch becomes an explicit uncertain receipt");
     const stalledRecord = Object.values(hub.store.getSecurity().nativeCommandResults).find((entry) => entry.result?.commandId === stalledCommand.commandId);
     assert.notEqual(stalledRecord.status, "dispatching", "the durable record does not hang at dispatching");
     await originalUpdateEntity(deviceId, stateEntityId, { state: "ON", stateRevision: Number(stalledRecord.observationRevision || 0) + 1, lastChanged: new Date().toISOString() });
@@ -1278,8 +1319,14 @@ test("Native v1 command route enforces current DTO, tenant scope and durable ide
     const afterStall = { ...command, commandId: "command-native-after-stall", controlId: outcomePower.controlId, descriptorRevision: outcomeDevice.descriptorRevision, idempotencyKey: "native-command-after-stall-0001", value: false };
     const afterStallOutcome = await send(afterStall);
     assert.equal(afterStallOutcome.response.status, 202, "later commands are not blocked by the stalled dispatch");
-    assert.equal(afterStallOutcome.body.status, "applied");
+    assert.equal((await settleCommandReceipt(afterStall.commandId, (body) => body?.status !== "accepted")).status, "applied");
 
+    // Let any background setting dispatch finish before counting effects.
+    for (let stable = 0, last = -1, attempt = 0; stable < 5 && attempt < 100; attempt += 1) {
+      const count = hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length;
+      stable = count === last ? stable + 1 : 0; last = count;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
     const beforeRetiredProbe = hub.store.listEvents(500).filter((event) => event.type === "device_command" && event.deviceId === deviceId).length;
     await hub.store.updateDeviceState(deviceId, { state: "ON" }, { protocol: "virtual", available: true });
     const retiredDevice = { ...hub.store.getDevice(deviceId), retired: true };

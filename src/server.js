@@ -2150,6 +2150,8 @@ function nativeDeviceView(principal, device) {
   // dispatch already in progress before they run.
   const nativeDeviceQueues = new Map();
   const nativeActiveDispatches = new Set();
+  // Per-device order for settings answered before their dispatch (see the command route).
+  const nativeEarlyDispatchChains = new Map();
   function runNativeClaimSerial(task) {
     const result = nativeCommandQueue.then(task, task);
     nativeCommandQueue = result.then(() => undefined, () => undefined);
@@ -2718,6 +2720,8 @@ function nativeDeviceView(principal, device) {
       if (!receipt) return nativeContractError(res, 404, "RESOURCE_NOT_FOUND", "The command receipt is unavailable to this membership");
       // A dispatch claim is not acceptance: the final authority check and the
       // adapter hand-off have not finished. Ask the caller to read again.
+      // A setting answered "accepted" before dispatch keeps reading as accepted while it is sent.
+      if (receipt.status === "dispatching" && receipt.earlyReply === true) return json(res, 200, receipt.result);
       if (receipt.status === "dispatching") return nativeContractError(res, 503, "CONTROL_UNAVAILABLE", "The command is still being dispatched; read its receipt again shortly", true);
       return json(res, 200, receipt.result);
     }
@@ -2920,6 +2924,9 @@ function nativeDeviceView(principal, device) {
         return nativeContractError(res, 403, "SCOPE_DENIED", "The Alexa delegation is outside the current permitted device scope");
       }
 
+      const earlyReply = !alexaPath && !offlinePrincipal && control?.idempotency === "set_value"
+        && control?.valueType !== "invoke" && control?.stepUpPolicy !== "required"
+        && !["security_lock", "lock_state"].includes(control?.semanticRole);
       return hubStore.urgently(() => runNativeDeviceSerial(String(command.deviceId || ""), async () => {
         let idempotencyHash, commandDigest, operationDigest, membershipFingerprint, principalFingerprint, commandIdKey, commandResults, result;
         let claimed = false;
@@ -3003,7 +3010,7 @@ function nativeDeviceView(principal, device) {
             accountId: String(scopedPrincipal.sub), policyRevision: Number(scopedPrincipal.policyRevision || 0),
             deviceId: String(command.deviceId), controlId: String(command.controlId), requestedValue: command.value,
             observationRevision: beforeObservation.revision, observationAt: Number.isFinite(beforeObservation.observedAtMs) ? new Date(beforeObservation.observedAtMs).toISOString() : null,
-            status: "dispatching", result,
+            status: "dispatching", result, ...(earlyReply ? { earlyReply: true } : {}),
           };
           commandIdIndex[commandIdKey] = idempotencyHash;
           await hubStore.mutateAtomically((state) => {
@@ -3022,108 +3029,129 @@ function nativeDeviceView(principal, device) {
         if (!claimed) return early;
         // The confirmation window starts at the claim, so a stalled dispatch still settles.
         scheduleNativeCommandTimeout(idempotencyHash);
-        try {
-          // Persisting the dispatch claim is asynchronous. Re-resolve both
-          // session authority and the live descriptor after that await, at
-          // the final effect boundary; otherwise a grant revocation or a
-          // control becoming read-only during persistence could still
-          // dispatch the stale snapshot captured above.
-          const currentPrincipal = offlinePrincipal ? (offlineLanAuthorisations.isCurrent(scopedPrincipal) ? scopedPrincipal : null)
-            : alexaPath ? alexaCommandAuth(bearerToken(req), String(command.commandId))
-              : appSessionAuth(bearerToken(req));
-          const principalStillMatches = currentPrincipal &&
-            currentPrincipal.principalType === scopedPrincipal.principalType &&
-            currentPrincipal.sub === scopedPrincipal.sub &&
-            currentPrincipal.sid === scopedPrincipal.sid &&
-            currentPrincipal.membershipId === scopedPrincipal.membershipId &&
-            currentPrincipal.homeId === scopedPrincipal.homeId &&
-            currentPrincipal.hubInstallId === scopedPrincipal.hubInstallId &&
-            currentPrincipal.householdRole === "TENANT" &&
-            currentPrincipal.scope.includes("tenant:device-command") && (!alexaPath ||
-              currentPrincipal.linkId === scopedPrincipal.linkId && currentPrincipal.endpointId === scopedPrincipal.endpointId &&
-              currentPrincipal.valueDigest === scopedPrincipal.valueDigest && currentPrincipal.idempotencyKey === command.idempotencyKey &&
-              currentPrincipal.expectedObservationRevision === scopedPrincipal.expectedObservationRevision);
-          const dispatchDevice = principalStillMatches ? hubStore.getDevice(String(command.deviceId || "")) : null;
-          const dispatchDto = dispatchDevice && appCanReadDevice(currentPrincipal, dispatchDevice)
-            ? serializeNativeDevice({ device: nativeDeviceView(currentPrincipal, dispatchDevice), homeId: String(currentPrincipal.homeId), homeMembershipId: String(currentPrincipal.membershipId), role: String(currentPrincipal.householdRole), areaIds: (currentPrincipal.areaIds || []).map(String), surfaces: allProjectedSurfaces(dispatchDevice), revision: Number(dispatchDevice.presentation?.descriptorRevision || 0) })
-            : null;
-          const dispatchControl = dispatchDto?.controls.find((candidate) => candidate.controlId === command.controlId);
-          const dispatchObservation = dispatchControl && Number.isSafeInteger(command.expectedObservationRevision)
-            ? nativeControlStates(currentPrincipal, [dispatchDto], dispatchDevice.id).find((state) => state.controlId === command.controlId)
-            : null;
-          // A setting's last report is still its value until a newer report arrives; the unchanged
-          // revision proves no newer report has. Measurements (read-only) still need a fresh value.
-          const observationStillCurrent = command.expectedObservationRevision === undefined
-            || Boolean(dispatchObservation && dispatchObservation.revision === command.expectedObservationRevision
-              && (dispatchObservation.quality === "fresh"
-                || (dispatchControl?.writable === true && nativeLastSetting(currentPrincipal, dispatchDevice, dispatchDto, dispatchControl, dispatchObservation) !== null)));
-          const dispatchEntity = dispatchDevice && dispatchControl
-            ? nativeRawEntityForControl(dispatchDevice, dispatchControl.controlId)
-            : null;
-          const dispatchBinding = dispatchControl && dispatchEntity
-            ? nativeCommandBinding({ ...dispatchControl, value: command.value }, dispatchEntity)
-            : null;
-          const dispatchAuthorized = Boolean(
-            principalStillMatches && dispatchDevice && dispatchDto?.lifecycle === "installed" &&
-            dispatchDto.descriptorRevision === command.descriptorRevision &&
-            dispatchControl && stableJson(dispatchControl) === stableJson(control) &&
-            observationStillCurrent &&
-            validateNativeCommand(command, dispatchDto, dispatchControl, String(currentPrincipal.membershipId)) &&
-            dispatchEntity && dispatchBinding &&
-            appCanCommandDevice(currentPrincipal, dispatchDevice, { controlId: dispatchControl.controlId }, dispatchEntity, String(dispatchBinding.serviceId || "").toLowerCase())
-          );
-          if (!dispatchAuthorized) {
-            commandResults[idempotencyHash] = {
-              commandDigest,
-              operationDigest,
-              membershipFingerprint,
-              principalFingerprint,
-              commandIdKey,
-              deviceId: String(command.deviceId),
-              controlId: String(command.controlId),
-              status: "rejected",
-              retentionExpiresAt: new Date(Number(clock()) + nativeCommandReceiptTtlMs).toISOString(),
-              result: { commandId: command.commandId, homeId: command.homeId, status: "denied", acceptedAt: null, completedAt: null, errorCode: "AUTHORITY_CHANGED_BEFORE_DISPATCH" },
-            };
-            await hubStore.mutateAtomically((state) => {
-              state.security.nativeCommandResults[idempotencyHash] = commandResults[idempotencyHash];
-            });
-            return nativeContractError(res, 409, "CATALOG_REVISION_MISMATCH", "The current session or control authority changed before dispatch; refresh and confirm again");
-          }
-          const dispatched = await boundedNativeDispatch(() => dispatchNativeCommand(currentPrincipal, dispatchDevice, dispatchControl, command.value));
-          if (!dispatched?.dispatched) throw Object.assign(new Error("The current protocol binding is unavailable"), { code: "CONTROL_BINDING_UNAVAILABLE", statusCode: 409 });
-          // Adapter dispatch can overlap receipt timers/physical reports.
-          // Never replace every receipt with the pre-dispatch snapshot or
-          // regress an already terminal result back to accepted.
-          await hubStore.mutateAtomically((state) => {
-            const current = state.security?.nativeCommandResults?.[idempotencyHash];
-            if (current?.status === "dispatching") {
-              state.security.nativeCommandResults[idempotencyHash] = {
-                ...current, status: "accepted", adapterProtocol: dispatched.protocol,
+        // An ordinary setting (target, brightness…) is answered as soon as its claim is saved: the phone
+        // already treats "accepted" as received-and-checking, and sending the next tap no longer waits for
+        // the radio dispatch and its saves. Dispatches for one device still run strictly in order.
+        // Actions, locks, step-up, Alexa and offline commands keep answering after dispatch.
+        let replied = false;
+        const reply = (status, body) => (replied ? undefined : (replied = true, json(res, status, body)));
+        const replyError = (...args) => (replied ? undefined : (replied = true, nativeContractError(res, ...args)));
+        const settle = async () => {
+          try {
+            // Persisting the dispatch claim is asynchronous. Re-resolve both
+            // session authority and the live descriptor after that await, at
+            // the final effect boundary; otherwise a grant revocation or a
+            // control becoming read-only during persistence could still
+            // dispatch the stale snapshot captured above.
+            const currentPrincipal = offlinePrincipal ? (offlineLanAuthorisations.isCurrent(scopedPrincipal) ? scopedPrincipal : null)
+              : alexaPath ? alexaCommandAuth(bearerToken(req), String(command.commandId))
+                : appSessionAuth(bearerToken(req));
+            const principalStillMatches = currentPrincipal &&
+              currentPrincipal.principalType === scopedPrincipal.principalType &&
+              currentPrincipal.sub === scopedPrincipal.sub &&
+              currentPrincipal.sid === scopedPrincipal.sid &&
+              currentPrincipal.membershipId === scopedPrincipal.membershipId &&
+              currentPrincipal.homeId === scopedPrincipal.homeId &&
+              currentPrincipal.hubInstallId === scopedPrincipal.hubInstallId &&
+              currentPrincipal.householdRole === "TENANT" &&
+              currentPrincipal.scope.includes("tenant:device-command") && (!alexaPath ||
+                currentPrincipal.linkId === scopedPrincipal.linkId && currentPrincipal.endpointId === scopedPrincipal.endpointId &&
+                currentPrincipal.valueDigest === scopedPrincipal.valueDigest && currentPrincipal.idempotencyKey === command.idempotencyKey &&
+                currentPrincipal.expectedObservationRevision === scopedPrincipal.expectedObservationRevision);
+            const dispatchDevice = principalStillMatches ? hubStore.getDevice(String(command.deviceId || "")) : null;
+            const dispatchDto = dispatchDevice && appCanReadDevice(currentPrincipal, dispatchDevice)
+              ? serializeNativeDevice({ device: nativeDeviceView(currentPrincipal, dispatchDevice), homeId: String(currentPrincipal.homeId), homeMembershipId: String(currentPrincipal.membershipId), role: String(currentPrincipal.householdRole), areaIds: (currentPrincipal.areaIds || []).map(String), surfaces: allProjectedSurfaces(dispatchDevice), revision: Number(dispatchDevice.presentation?.descriptorRevision || 0) })
+              : null;
+            const dispatchControl = dispatchDto?.controls.find((candidate) => candidate.controlId === command.controlId);
+            const dispatchObservation = dispatchControl && Number.isSafeInteger(command.expectedObservationRevision)
+              ? nativeControlStates(currentPrincipal, [dispatchDto], dispatchDevice.id).find((state) => state.controlId === command.controlId)
+              : null;
+            // A setting's last report is still its value until a newer report arrives; the unchanged
+            // revision proves no newer report has. Measurements (read-only) still need a fresh value.
+            const observationStillCurrent = command.expectedObservationRevision === undefined
+              || Boolean(dispatchObservation && dispatchObservation.revision === command.expectedObservationRevision
+                && (dispatchObservation.quality === "fresh"
+                  || (dispatchControl?.writable === true && nativeLastSetting(currentPrincipal, dispatchDevice, dispatchDto, dispatchControl, dispatchObservation) !== null)));
+            const dispatchEntity = dispatchDevice && dispatchControl
+              ? nativeRawEntityForControl(dispatchDevice, dispatchControl.controlId)
+              : null;
+            const dispatchBinding = dispatchControl && dispatchEntity
+              ? nativeCommandBinding({ ...dispatchControl, value: command.value }, dispatchEntity)
+              : null;
+            const dispatchAuthorized = Boolean(
+              principalStillMatches && dispatchDevice && dispatchDto?.lifecycle === "installed" &&
+              dispatchDto.descriptorRevision === command.descriptorRevision &&
+              dispatchControl && stableJson(dispatchControl) === stableJson(control) &&
+              observationStillCurrent &&
+              validateNativeCommand(command, dispatchDto, dispatchControl, String(currentPrincipal.membershipId)) &&
+              dispatchEntity && dispatchBinding &&
+              appCanCommandDevice(currentPrincipal, dispatchDevice, { controlId: dispatchControl.controlId }, dispatchEntity, String(dispatchBinding.serviceId || "").toLowerCase())
+            );
+            if (!dispatchAuthorized) {
+              commandResults[idempotencyHash] = {
+                commandDigest,
+                operationDigest,
+                membershipFingerprint,
+                principalFingerprint,
+                commandIdKey,
+                deviceId: String(command.deviceId),
+                controlId: String(command.controlId),
+                status: "rejected",
+                retentionExpiresAt: new Date(Number(clock()) + nativeCommandReceiptTtlMs).toISOString(),
+                result: earlyReply
+                  ? { ...result, status: "failed", completedAt: new Date(clock()).toISOString(), errorCode: "AUTHORITY_CHANGED_BEFORE_DISPATCH" }
+                  : { commandId: command.commandId, homeId: command.homeId, status: "denied", acceptedAt: null, completedAt: null, errorCode: "AUTHORITY_CHANGED_BEFORE_DISPATCH" },
               };
+              await hubStore.mutateAtomically((state) => {
+                state.security.nativeCommandResults[idempotencyHash] = commandResults[idempotencyHash];
+              });
+              return replyError(409, "CATALOG_REVISION_MISMATCH", "The current session or control authority changed before dispatch; refresh and confirm again");
             }
-          });
-          await reconcileNativeCommandObservation(String(command.deviceId), String(command.controlId));
-          const settledEntry = hubStore.getSecurity?.()?.nativeCommandResults?.[idempotencyHash];
-          const settledResult = settledEntry?.result || result;
-          if (settledEntry?.status === "accepted") {
-            scheduleNativeCommandTimeout(idempotencyHash);
-            queueNativeEvent({ kind: "command", deviceId: String(command.deviceId), commandId: String(command.commandId), membershipFingerprint });
+            const dispatched = await boundedNativeDispatch(() => dispatchNativeCommand(currentPrincipal, dispatchDevice, dispatchControl, command.value));
+            if (!dispatched?.dispatched) throw Object.assign(new Error("The current protocol binding is unavailable"), { code: "CONTROL_BINDING_UNAVAILABLE", statusCode: 409 });
+            // Adapter dispatch can overlap receipt timers/physical reports.
+            // Never replace every receipt with the pre-dispatch snapshot or
+            // regress an already terminal result back to accepted.
+            await hubStore.mutateAtomically((state) => {
+              const current = state.security?.nativeCommandResults?.[idempotencyHash];
+              if (current?.status === "dispatching") {
+                state.security.nativeCommandResults[idempotencyHash] = {
+                  ...current, status: "accepted", adapterProtocol: dispatched.protocol,
+                };
+              }
+            });
+            await reconcileNativeCommandObservation(String(command.deviceId), String(command.controlId));
+            const settledEntry = hubStore.getSecurity?.()?.nativeCommandResults?.[idempotencyHash];
+            const settledResult = settledEntry?.result || result;
+            if (settledEntry?.status === "accepted") {
+              scheduleNativeCommandTimeout(idempotencyHash);
+              queueNativeEvent({ kind: "command", deviceId: String(command.deviceId), commandId: String(command.commandId), membershipFingerprint });
+            }
+            return reply(202, settledResult);
+          } catch (error) {
+            const definiteFailure = Number(error?.statusCode) >= 400 && Number(error?.statusCode) < 500;
+            const finalStatus = definiteFailure ? "failed" : "uncertain";
+            const finalCode = String(error?.code || (definiteFailure ? "COMMAND_REJECTED" : "COMMAND_OUTCOME_UNCERTAIN"));
+            console.error(`[native-command] dispatch ended ${finalStatus}: ${finalCode}`);
+            const settled = await saveNativeCommandOutcome(idempotencyHash, finalStatus, finalCode).catch(() => null);
+            // A genuine observation may already have settled this receipt while
+            // dispatch failed or timed out. Never replace it from the old claim.
+            const currentResult = hubStore.getSecurity?.()?.nativeCommandResults?.[idempotencyHash]?.result;
+            return reply(202, settled || currentResult || nativeCommandOutcome(result, "uncertain", "COMMAND_OUTCOME_UNCERTAIN"));
+          } finally {
+            releaseDispatch?.();
           }
-          return json(res, 202, settledResult);
-        } catch (error) {
-          const definiteFailure = Number(error?.statusCode) >= 400 && Number(error?.statusCode) < 500;
-          const finalStatus = definiteFailure ? "failed" : "uncertain";
-          const finalCode = String(error?.code || (definiteFailure ? "COMMAND_REJECTED" : "COMMAND_OUTCOME_UNCERTAIN"));
-          console.error(`[native-command] dispatch ended ${finalStatus}: ${finalCode}`);
-          const settled = await saveNativeCommandOutcome(idempotencyHash, finalStatus, finalCode).catch(() => null);
-          // A genuine observation may already have settled this receipt while
-          // dispatch failed or timed out. Never replace it from the old claim.
-          const currentResult = hubStore.getSecurity?.()?.nativeCommandResults?.[idempotencyHash]?.result;
-          return json(res, 202, settled || currentResult || nativeCommandOutcome(result, "uncertain", "COMMAND_OUTCOME_UNCERTAIN"));
-        } finally {
-          releaseDispatch?.();
+        };
+        if (earlyReply) {
+          const chainKey = String(command.deviceId);
+          const previous = nativeEarlyDispatchChains.get(chainKey) || Promise.resolve();
+          const run = previous.catch(() => undefined).then(settle);
+          nativeEarlyDispatchChains.set(chainKey, run);
+          run.catch((error) => console.error(`[native-command] background dispatch failed: ${error?.code || error?.message || error}`))
+            .finally(() => { if (nativeEarlyDispatchChains.get(chainKey) === run) nativeEarlyDispatchChains.delete(chainKey); });
+          return reply(202, result);
         }
+        return settle();
       }));
     }
 
