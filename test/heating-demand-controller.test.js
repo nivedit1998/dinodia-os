@@ -265,3 +265,71 @@ test("store-side mapping cleanup disables safely when a mapped device disappears
   assert.equal(saved.config.boilerDeviceId, null);
   assert.deepEqual(saved.config.radiatorDeviceIds, []);
 });
+
+function temperatureOnlyBoiler(id, attributes = {}) {
+  const boiler = device(id, "boiler", { hvac_mode: undefined, hvac_modes: undefined, min_temp: 5, max_temp: 30, temperature: 28.5, current_temperature: 24.7, ...attributes });
+  const surface = boiler.presentation.surfaces[`${id}:surface`];
+  surface.state = "28.5";
+  delete surface.attributes.hvac_mode;
+  delete surface.attributes.hvac_modes;
+  delete surface.serviceRoutes["climate.set_hvac_mode"];
+  surface.capability.bindings = [{ serviceId: "climate.set_temperature" }];
+  return boiler;
+}
+
+test("a boiler without a writable mode is switched by 30°C request and 10°C standby temperatures", async () => {
+  const boiler = temperatureOnlyBoiler("tado");
+  const radiator = device("radiator", "radiator", { hvac_mode: "heat", temperature: 21, current_temperature: 19 });
+  const devices = [boiler, radiator];
+  const writes = [];
+  let clock = NOW;
+  const store = fakeStore({ ...DEFAULT_HEATING_DEMAND_CONFIG, boilerDeviceId: "tado", radiatorDeviceIds: ["radiator"] });
+  const controller = new HeatingDemandController({ store, eventBus: new EventEmitter(), getDevices: () => devices, getIntegrations: () => ({}),
+    executeAction: async (action) => { writes.push(action); }, now: () => clock, activity: { record: async () => {} } });
+  const boilerSurface = boiler.presentation.surfaces["tado:surface"];
+  const radiatorSurface = radiator.presentation.surfaces["radiator:surface"];
+
+  await controller.configure({ ...DEFAULT_HEATING_DEMAND_CONFIG, enabled: true, boilerDeviceId: "tado", radiatorDeviceIds: ["radiator"] });
+  assert.deepEqual(writes.map((row) => [row.serviceId, row.data]), [["climate.set_temperature", { temperature: 30 }]],
+    "a calling radiator must request heat by temperature only, never by an unsupported mode");
+  boilerSurface.attributes.temperature = 30;
+  await controller.evaluate({ execute: true });
+  assert.equal(writes.length, 1, "the observed 30°C target confirms the request without a repeat");
+  assert.equal(controller.status().runtime?.lastCommand?.result ?? store.getHeatingDemandController().runtime.lastCommand.result, "observed");
+
+  radiatorSurface.attributes.temperature = 19;
+  await controller.evaluate({ execute: true });
+  assert.deepEqual(writes[1], { deviceId: "tado", serviceId: "climate.set_temperature", data: { temperature: 10 } },
+    "satisfied demand must release heat by dropping to the 10°C standby");
+  boilerSurface.attributes.temperature = 10;
+  await controller.evaluate({ execute: true });
+  assert.equal(writes.length, 2);
+
+  // An outside change (for example the boiler's own schedule) is put back after the cooldown.
+  clock = NOW + 60_000;
+  boilerSurface.attributes.temperature = 21;
+  await controller.evaluate({ execute: true });
+  assert.deepEqual(writes[2]?.data, { temperature: 10 });
+  await controller.stop();
+});
+
+test("temperature-switched boilers clamp to the advertised range and refuse an inverted configuration", () => {
+  const boiler = temperatureOnlyBoiler("narrow", { min_temp: 12, max_temp: 25 });
+  const radiator = device("radiator", "radiator", { hvac_mode: "heat", temperature: 21, current_temperature: 19 });
+  const verification = buildReadOnlyVerification({ controllerConfig: { ...DEFAULT_HEATING_DEMAND_CONFIG, boilerDeviceId: "narrow", radiatorDeviceIds: ["radiator"] }, devices: [boiler, radiator], now: NOW });
+  const ready = verification.checks.find((check) => check.name === "boiler_climate_ready");
+  assert.equal(ready.result, "pass");
+  assert.match(ready.detail, /25°C to call for heat, 12°C standby/);
+  assert.deepEqual(verification.validationResults.map((row) => row.result), [true, true]);
+  assert.equal(verification.writesAttempted, 0);
+  assert.throws(() => new HeatingDemandController({ store: fakeStore({}), eventBus: new EventEmitter(), getDevices: () => [boiler, radiator], getIntegrations: () => ({}) })
+    .config.call({ store: fakeStore({ ...DEFAULT_HEATING_DEMAND_CONFIG, standbyTemperatureCelsius: 30, requestTemperatureCelsius: 30 }), getDevices: () => [boiler, radiator] }), { code: "invalid_boiler_temperatures" });
+});
+
+test("boilers with a writable mode keep heat/off mode control unchanged", () => {
+  const evaluation = evaluateHeatingDemand({ boiler: snapshot({ modeWritable: true, temperatureWritable: true, range: { min: 5, max: 35 } }),
+    radiators: [snapshot({ deviceId: "r", mode: "heat", action: "heat" })], config: DEFAULT_HEATING_DEMAND_CONFIG, now: NOW });
+  assert.equal(evaluation.boilerControl, "mode");
+  assert.equal(evaluation.desiredBoilerMode, "heat");
+  assert.equal(evaluation.desiredBoilerTemperature, 30);
+});

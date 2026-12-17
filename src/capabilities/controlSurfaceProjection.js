@@ -32,6 +32,22 @@ function valueFor(entities, patterns) {
   return undefined;
 }
 
+// A generic "temperature" key also matches measured-temperature sources such
+// as a Matter thermostat's LocalTemperature. Prefer explicit setpoint keys, and
+// never read a measured-temperature source as the target.
+const SETPOINT_KEYS = ["occupied_heating_setpoint", "current_heating_setpoint", "target_temperature", "target_temp"];
+const MEASURED_KEYS = ["current_temperature", "current_temp", "local_temperature", "measured_temperature"];
+
+function targetTemperatureFor(entities) {
+  const preferred = valueFor(entities, SETPOINT_KEYS);
+  if (preferred !== undefined) return preferred;
+  const notMeasured = entities.filter((entity) => {
+    const text = [entity.stateKey, entity.logicalKey, entity.name, entity.expose?.property, entity.binding?.property].map(token).join("_");
+    return !MEASURED_KEYS.some((key) => { const wanted = token(key); return text.includes(wanted) || text.includes(wanted.replaceAll("_", "")); });
+  });
+  return valueFor(notMeasured, ["temperature"]);
+}
+
 function numeric(value) {
   const result = Number(value);
   return Number.isFinite(result) ? result : undefined;
@@ -62,7 +78,7 @@ function liveAttributes(device, surface, sources) {
     if (color !== undefined) attributes.hs_color = clone(color);
   }
   if (domain === "climate") {
-    const target = numeric(valueFor(sources, ["temperature", "target_temperature", "target_temp", "occupied_heating_setpoint", "current_heating_setpoint"]));
+    const target = numeric(targetTemperatureFor(sources));
     const current = numeric(valueFor(sources, ["current_temperature", "current_temp", "local_temperature", "measured_temperature"]));
     if (target !== undefined) attributes.temperature = target;
     if (current !== undefined) attributes.current_temperature = current;

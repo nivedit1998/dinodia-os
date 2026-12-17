@@ -11,6 +11,7 @@ const DEFAULT_HEATING_DEMAND_CONFIG = Object.freeze({
   unknownGraceSeconds: 300,
   requestTemperatureEnabled: true,
   requestTemperatureCelsius: 30,
+  standbyTemperatureCelsius: 10,
   commandCooldownSeconds: 30,
 });
 
@@ -208,8 +209,12 @@ function normalizeHeatingDemandConfig(input = {}, devices = []) {
     unknownGraceSeconds: Math.round(boundedNumber(value.unknownGraceSeconds, 300, 60, 1800)),
     requestTemperatureEnabled: value.requestTemperatureEnabled !== false,
     requestTemperatureCelsius: boundedNumber(value.requestTemperatureCelsius, 30, 5, 35, 0.5),
+    standbyTemperatureCelsius: boundedNumber(value.standbyTemperatureCelsius, 10, 5, 30, 0.5),
     commandCooldownSeconds: Math.round(boundedNumber(value.commandCooldownSeconds, 30, 5, 600)),
   };
+  if (config.standbyTemperatureCelsius >= config.requestTemperatureCelsius) {
+    throw Object.assign(new Error("The standby temperature must be below the heat request temperature"), { code: "invalid_boiler_temperatures", statusCode: 400 });
+  }
   const boilerIds = new Set(boilers.map((device) => String(device.id)));
   const radiatorIds = new Set(radiators.map((device) => String(device.id)));
   if (config.boilerDeviceId && !boilerIds.has(config.boilerDeviceId)) {
@@ -225,6 +230,49 @@ function normalizeHeatingDemandConfig(input = {}, devices = []) {
     throw Object.assign(new Error("Set up at least one device labelled Radiator first"), { code: "radiator_mapping_required", statusCode: 400 });
   }
   return config;
+}
+
+// Boilers differ in what they let us command. A boiler with a writable heat/off
+// mode is switched by mode (plus the optional request temperature). A boiler
+// that only exposes a writable target temperature, such as many Matter
+// thermostats, is switched by temperature instead: the request temperature
+// calls for heat and the standby temperature releases it. Both temperatures
+// are clamped to the boiler's own advertised range.
+function boilerControlStrategy(snapshot) {
+  if (snapshot?.modeWritable) return "mode";
+  if (snapshot?.temperatureWritable) return "temperature";
+  return "none";
+}
+
+function clampToRange(value, range) {
+  let result = Number(value);
+  if (Number.isFinite(range?.min)) result = Math.max(result, range.min);
+  if (Number.isFinite(range?.max)) result = Math.min(result, range.max);
+  return result;
+}
+
+function boilerTemperatureTargets(config, snapshot) {
+  const effective = config || DEFAULT_HEATING_DEMAND_CONFIG;
+  const heat = clampToRange(effective.requestTemperatureCelsius ?? DEFAULT_HEATING_DEMAND_CONFIG.requestTemperatureCelsius, snapshot?.range);
+  const off = clampToRange(effective.standbyTemperatureCelsius ?? DEFAULT_HEATING_DEMAND_CONFIG.standbyTemperatureCelsius, snapshot?.range);
+  return { heat, off, distinct: Number.isFinite(heat) && Number.isFinite(off) && heat - off >= 0.5 };
+}
+
+function effectiveBoilerStrategy(snapshot, config) {
+  const strategy = boilerControlStrategy(snapshot);
+  if (strategy === "temperature" && !boilerTemperatureTargets(config, snapshot).distinct) return "none";
+  return strategy;
+}
+
+function observedBoilerMode(snapshot, config) {
+  if (!snapshot) return null;
+  if (effectiveBoilerStrategy(snapshot, config) !== "temperature") return snapshot.mode || null;
+  const targets = boilerTemperatureTargets(config, snapshot);
+  const value = snapshot.targetTemperature;
+  if (!Number.isFinite(value)) return "unknown";
+  if (Math.abs(value - targets.heat) < 0.1) return "heat";
+  if (Math.abs(value - targets.off) < 0.1) return "off";
+  return "unknown";
 }
 
 function radiatorDemand(snapshot, config) {
@@ -281,7 +329,10 @@ function evaluateHeatingDemand({ boiler, radiators, config = DEFAULT_HEATING_DEM
     unknownRadiatorIds,
     allUnknown,
     desiredBoilerMode,
-    desiredBoilerTemperature: desiredBoilerMode === "heat" && config.requestTemperatureEnabled ? Number(config.requestTemperatureCelsius) : null,
+    desiredBoilerTemperature: effectiveBoilerStrategy(boiler, config) === "temperature" && desiredBoilerMode
+      ? boilerTemperatureTargets(config, boiler)[desiredBoilerMode === "heat" ? "heat" : "off"]
+      : desiredBoilerMode === "heat" && config.requestTemperatureEnabled ? Number(config.requestTemperatureCelsius) : null,
+    boilerControl: effectiveBoilerStrategy(boiler, config),
     boilerSnapshot: boiler || null,
   };
 }
@@ -350,29 +401,35 @@ function buildReadOnlyVerification({ controllerConfig = {}, devices = [], integr
   const boiler = devices.find((device) => String(device.id) === String(effective.boilerDeviceId)) || null;
   const radiators = effective.radiatorDeviceIds.map((id) => devices.find((device) => String(device.id) === String(id))).filter(Boolean);
   const boilerSurface = climateSurface(boiler);
+  const boilerSnapshot = boiler ? normalizeClimateSnapshot(boiler, now, effective.stateFreshnessSeconds) : null;
+  const strategy = effectiveBoilerStrategy(boilerSnapshot, effective);
+  const targets = boilerTemperatureTargets(effective, boilerSnapshot);
   const radiatorSnapshots = radiators.map((device) => normalizeClimateSnapshot(device, now, effective.stateFreshnessSeconds));
   const checks = [];
   const add = (name, ok, detail, result = ok ? "pass" : "fail") => checks.push({ name, result, detail });
   add("mapping_complete", Boolean(boiler && radiators.length), boiler && radiators.length ? "One boiler and mapped radiators are selected." : "Select one boiler and at least one radiator.");
-  add("boiler_climate_ready", Boolean(boilerSurface && routeAvailable(boilerSurface, "climate.set_hvac_mode")), boilerSurface && routeAvailable(boilerSurface, "climate.set_hvac_mode") ? "The boiler exposes a writable climate mode route." : "The boiler has no writable climate mode route.");
+  add("boiler_climate_ready", Boolean(boilerSurface && strategy !== "none"), strategy === "mode" ? "The boiler exposes a writable climate mode route." : strategy === "temperature" ? "The boiler has no writable mode; it will be switched by target temperature (" + targets.heat + "°C to call for heat, " + targets.off + "°C standby)." : "The boiler exposes neither a writable climate mode nor a writable target temperature.");
   const allFresh = radiatorSnapshots.length > 0 && radiatorSnapshots.every((item) => item.available && item.fresh);
   add("radiator_state_readable", allFresh, allFresh ? "Mapped radiator states are available and fresh." : "One or more radiator states are unavailable or stale.", allFresh ? "pass" : "warn");
   add("provider_connectivity", Boolean(boiler && providerHealthy(boiler, integrations) && radiators.every((device) => providerHealthy(device, integrations))), "All mapped device providers report healthy read-side connectivity.");
   const validationResults = [];
   if (boilerSurface) {
-    const requests = [
+    const requests = strategy === "temperature" ? [
+      ["climate.set_temperature", { temperature: targets.heat }],
+      ["climate.set_temperature", { temperature: targets.off }],
+    ] : [
       ["climate.set_hvac_mode", { hvac_mode: "heat" }],
       ["climate.set_hvac_mode", { hvac_mode: "off" }],
     ];
-    if (effective.requestTemperatureEnabled) requests.push(["climate.set_temperature", { temperature: effective.requestTemperatureCelsius }]);
+    if (strategy !== "temperature" && effective.requestTemperatureEnabled) requests.push(["climate.set_temperature", { temperature: effective.requestTemperatureCelsius }]);
     for (const [serviceId, data] of requests) {
       const result = commandResolver ? commandResolver({ device: boiler, serviceId, data: clone(data), validateOnly: true }) : commandValidation(boilerSurface, serviceId, data);
       validationResults.push({ serviceId, result: result?.ok === true, detail: result?.reason || "Validation completed." });
     }
   }
   const adapterOK = validationResults.length > 0 && validationResults.every((item) => item.result);
-  add("command_adapter_validation", adapterOK, adapterOK ? "Heat, off, and configured request-temperature commands validate in memory." : "One or more normalized commands failed validation.");
-  add("command_route_resolution", Boolean(boilerSurface && routeAvailable(boilerSurface, "climate.set_hvac_mode")), "The common climate mode route resolves.");
+  add("command_adapter_validation", adapterOK, adapterOK ? (strategy === "temperature" ? "Heat-request and standby temperature commands validate in memory." : "Heat, off, and configured request-temperature commands validate in memory.") : "One or more normalized commands failed validation.");
+  add("command_route_resolution", Boolean(boilerSurface && routeAvailable(boilerSurface, strategy === "temperature" ? "climate.set_temperature" : "climate.set_hvac_mode")), strategy === "temperature" ? "The climate target-temperature route resolves." : "The common climate mode route resolves.");
   return {
     schemaVersion: 1,
     checkedAt: new Date(now).toISOString(),
@@ -566,7 +623,8 @@ class HeatingDemandController {
       callingRadiatorIds: evaluation.callingRadiatorIds,
       unknownRadiatorIds: evaluation.unknownRadiatorIds,
       desiredBoilerMode: evaluation.desiredBoilerMode,
-      observedBoilerMode: boiler?.mode || null,
+      observedBoilerMode: observedBoilerMode(boiler, config),
+      boilerControl: evaluation.boilerControl,
       unknownSince,
       integrations: summarizeIntegrations(integrations),
       lastEvaluation: evaluation,
@@ -590,13 +648,22 @@ class HeatingDemandController {
 
   async applyDesiredState({ config, boilerDevice, boiler, evaluation }) {
     if (this.commandInFlight || !this.executeAction) return;
-    const modeNeedsCommand = boiler?.mode !== evaluation.desiredBoilerMode;
-    const temperatureNeedsCommand = evaluation.desiredBoilerMode === "heat" && config.requestTemperatureEnabled && boiler?.temperatureWritable && (!Number.isFinite(boiler.targetTemperature) || Math.abs(boiler.targetTemperature - config.requestTemperatureCelsius) >= 0.1);
-    const signature = String(evaluation.desiredBoilerMode) + ":" + (temperatureNeedsCommand ? String(config.requestTemperatureCelsius) : "");
+    const strategy = effectiveBoilerStrategy(boiler, config);
+    if (strategy === "none") return;
+    const observedMode = observedBoilerMode(boiler, config);
+    const byTemperature = strategy === "temperature";
+    const desiredTemperature = byTemperature
+      ? boilerTemperatureTargets(config, boiler)[evaluation.desiredBoilerMode === "heat" ? "heat" : "off"]
+      : config.requestTemperatureCelsius;
+    const modeNeedsCommand = !byTemperature && observedMode !== evaluation.desiredBoilerMode;
+    const temperatureNeedsCommand = byTemperature
+      ? (!Number.isFinite(boiler?.targetTemperature) || Math.abs(boiler.targetTemperature - desiredTemperature) >= 0.1)
+      : evaluation.desiredBoilerMode === "heat" && config.requestTemperatureEnabled && boiler?.temperatureWritable && (!Number.isFinite(boiler.targetTemperature) || Math.abs(boiler.targetTemperature - config.requestTemperatureCelsius) >= 0.1);
+    const signature = String(evaluation.desiredBoilerMode) + ":" + (temperatureNeedsCommand ? String(desiredTemperature) : "");
     const nextRetryAt = dateValue(this.runtime.nextRetryAt);
     if (nextRetryAt !== null && nextRetryAt > Number(this.now())) return;
     if (this.runtime.commandPending) {
-      if (!modeNeedsCommand && !temperatureNeedsCommand && boiler?.mode === this.runtime.commandPending.desiredMode) await this.markObserved(boiler);
+      if (!modeNeedsCommand && !temperatureNeedsCommand && observedMode === this.runtime.commandPending.desiredMode) await this.markObserved(boiler, config);
       return;
     }
     const lastCommandAt = dateValue(this.runtime.lastCommand?.at);
@@ -606,12 +673,12 @@ class HeatingDemandController {
       this.runtime.consecutiveFailures = 0;
       this.runtime.retryDelaySeconds = 0;
       this.runtime.nextRetryAt = null;
-      if (this.runtime.commandPending && boiler?.mode === this.runtime.commandPending.desiredMode) await this.markObserved(boiler);
+      if (this.runtime.commandPending && observedMode === this.runtime.commandPending.desiredMode) await this.markObserved(boiler, config);
       return;
     }
     const actions = [];
     if (modeNeedsCommand) actions.push({ serviceId: "climate.set_hvac_mode", data: { hvac_mode: evaluation.desiredBoilerMode }, desired: evaluation.desiredBoilerMode });
-    if (temperatureNeedsCommand) actions.push({ serviceId: "climate.set_temperature", data: { temperature: config.requestTemperatureCelsius }, desired: config.requestTemperatureCelsius });
+    if (temperatureNeedsCommand) actions.push({ serviceId: "climate.set_temperature", data: { temperature: desiredTemperature }, desired: desiredTemperature });
     this.commandInFlight = (async () => {
       for (const action of actions) {
         try {
@@ -619,7 +686,7 @@ class HeatingDemandController {
           this.lastCommandSignature = signature;
           const at = new Date(this.now()).toISOString();
           this.runtime.lastCommand = { at, serviceId: action.serviceId, desired: action.desired, result: "accepted", observedAt: null };
-          this.runtime.commandPending = { at, serviceId: action.serviceId, desiredMode: evaluation.desiredBoilerMode, desiredTemperature: evaluation.desiredBoilerTemperature };
+          this.runtime.commandPending = { at, serviceId: action.serviceId, desiredMode: evaluation.desiredBoilerMode, desiredTemperature: byTemperature ? desiredTemperature : evaluation.desiredBoilerTemperature };
           this.runtime.consecutiveFailures = 0;
           this.runtime.retryDelaySeconds = 0;
           this.runtime.nextRetryAt = null;
@@ -706,8 +773,8 @@ class HeatingDemandController {
     await Promise.allSettled([this.evaluationInFlight, this.commandInFlight].filter(Boolean));
   }
 
-  async markObserved(boiler) {
-    if (!this.runtime.commandPending || boiler?.mode !== this.runtime.commandPending.desiredMode) return;
+  async markObserved(boiler, config) {
+    if (!this.runtime.commandPending || observedBoilerMode(boiler, config) !== this.runtime.commandPending.desiredMode) return;
     const wantedTemperature = this.runtime.commandPending.desiredTemperature;
     if (wantedTemperature !== null && wantedTemperature !== undefined && Number.isFinite(boiler.targetTemperature) && Math.abs(boiler.targetTemperature - Number(wantedTemperature)) >= 0.1) return;
     const observedAt = new Date(this.now()).toISOString();
@@ -740,6 +807,8 @@ class HeatingDemandController {
 }
 
 module.exports = {
+  boilerControlStrategy,
+  observedBoilerMode,
   DEFAULT_HEATING_DEMAND_CONFIG,
   DEFAULT_HEATING_DEMAND_RUNTIME,
   HeatingDemandController,
