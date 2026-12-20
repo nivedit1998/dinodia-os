@@ -58,7 +58,7 @@ function validateLanEndpointObservation(value, serial, expectedPort = 80) {
 
 // Event types that may wait for the next scheduled sync instead of forcing an
 // immediate follow-up round trip to Platform.
-const ROUTINE_SYNC_EVENT_TYPES = new Set(["usage.bucket", "temperature.sample", "analytics.day"]);
+const ROUTINE_SYNC_EVENT_TYPES = new Set(["usage.bucket", "temperature.sample", "analytics.day", "analytics.state.day"]);
 // With nothing urgent to send, a hub contacts Platform at most this often. Routine telemetry is "latest absolute totals", so waiting
 // loses nothing: many updates to the same total collapse into one, which keeps the Platform's database work (and its egress allowance)
 // proportional to this interval rather than to how often a device happens to report.
