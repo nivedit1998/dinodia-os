@@ -20,7 +20,7 @@ function pairingWith({ events = [], ack = 10, lastSuccessAgoMs = 5000, incidents
 }
 
 test("an idle hub with only routine telemetry queued does not call Platform", async () => {
-  const pairing = pairingWith({ events: [{ sequence: 11, type: "usage.bucket" }, { sequence: 12, type: "temperature.sample" }, { sequence: 13, type: "analytics.day" }] });
+  const pairing = pairingWith({ events: [{ sequence: 11, type: "usage.bucket" }, { sequence: 12, type: "temperature.sample" }, { sequence: 13, type: "analytics.day" }, { sequence: 14, type: "analytics.state.day" }] });
   await pairing.scheduledSync();
   assert.equal(pairing.calls, 0);
 });
@@ -71,7 +71,7 @@ test("pending incidents, endpoint reports or no prior success always sync", asyn
 
 test("only urgent events trigger the immediate follow-up after a successful sync", () => {
   const source = fs.readFileSync(path.join(__dirname, "../src/platformPairing.js"), "utf8");
-  assert.match(source, /const ROUTINE_SYNC_EVENT_TYPES = new Set\(\["usage\.bucket", "temperature\.sample", "analytics\.day"\]\)/);
+  assert.match(source, /const ROUTINE_SYNC_EVENT_TYPES = new Set\(\["usage\.bucket", "temperature\.sample", "analytics\.day", "analytics\.state\.day"\]\)/);
   assert.match(source, /\(nextUrgent && installationSyncMode === "ACTIVE"\)/);
   assert.match(source, /setInterval\(\(\) => this\.scheduledSync\(\)/);
 });
