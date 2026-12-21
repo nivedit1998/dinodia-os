@@ -709,17 +709,18 @@ class PlatformPairing {
     // Routine telemetry alone does not wake an idle hub; it rides on the next
     // idle-cadence sync with its latest absolute totals.
     const pending = (outbox?.events || []).find((event) => event.sequence > ack && !this.isRoutineEvent(event));
-    const incidents = this.store.listPendingIncidentEnvelopes?.().length || 0;
     const lastSuccessMs = Date.parse(this.lastSuccess || "");
-    const idle = !pending && !incidents && !this.pendingEndpointHeartbeat && Number.isFinite(lastSuccessMs)
+    // Cloud-eligible incident transitions already enter the durable sync outbox.
+    // Local envelopes can remain pending until their device policy permits upload.
+    const idle = !pending && !this.pendingEndpointHeartbeat && Number.isFinite(lastSuccessMs)
       && this.clock() - lastSuccessMs < IDLE_SYNC_INTERVAL_MS;
     if (idle) return Promise.resolve(null);
     const reasons = [];
     if (pending?.type === "device.upsert") {
-      const stableShape = this.lastSentStableUpsertShape.get(String(pending.aggregateId));
+      const stableShape = this.lastSentStableUpsertShape?.get(String(pending.aggregateId));
       reasons.push(stableShape === upsertShapeKey(pending, true) ? "availability" : "otherDeviceUpsert");
-    } else if (pending) reasons.push("otherOutbox");
-    if (incidents) reasons.push("incident");
+    } else if (pending?.type === "incident.transition") reasons.push("incident");
+    else if (pending) reasons.push("otherOutbox");
     if (this.pendingEndpointHeartbeat) reasons.push("endpoint");
     return this.syncNow(reasons.length ? reasons : ["idleTimer"]);
   }

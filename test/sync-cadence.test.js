@@ -61,8 +61,24 @@ test("a device.upsert that only moves the last-seen time is routine; any real ch
   assert.equal(fresh.calls, 1, "the first upsert after a restart is always sent");
 });
 
-test("pending incidents, endpoint reports or no prior success always sync", async () => {
-  for (const options of [{ incidents: 1 }, { endpoint: true }, { lastSuccessAgoMs: null }]) {
+test("local incident envelopes wait for routine sync while unacknowledged transitions wake it", async () => {
+  const acknowledged = [{ sequence: 10, type: "incident.transition" }];
+  const quiet = pairingWith({ incidents: 1, events: acknowledged });
+  await quiet.scheduledSync();
+  await quiet.scheduledSync();
+  assert.equal(quiet.calls, 0);
+
+  const due = pairingWith({ incidents: 1, lastSuccessAgoMs: 240000 });
+  await due.scheduledSync();
+  assert.equal(due.calls, 1);
+
+  const eligible = pairingWith({ incidents: 1, events: [...acknowledged, { sequence: 11, type: "incident.transition" }] });
+  await eligible.scheduledSync();
+  assert.equal(eligible.calls, 1);
+});
+
+test("endpoint reports or no prior success always sync", async () => {
+  for (const options of [{ endpoint: true }, { lastSuccessAgoMs: null }]) {
     const pairing = pairingWith(options);
     await pairing.scheduledSync();
     assert.equal(pairing.calls, 1, JSON.stringify(options));
