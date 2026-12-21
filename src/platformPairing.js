@@ -66,8 +66,9 @@ const ROUTINE_SYNC_EVENT_TYPES = new Set(["usage.bucket", "temperature.sample", 
 const IDLE_SYNC_INTERVAL_MS = 240000;
 
 // A device.upsert that differs from the last one sent only by its "last seen" time says nothing new about the device: it is routine.
-function upsertShapeKey(event) {
+function upsertShapeKey(event, ignoreAvailability = false) {
   const { observedAt, ...rest } = event?.payload && typeof event.payload === "object" ? event.payload : {};
+  if (ignoreAvailability) delete rest.available;
   return JSON.stringify(rest);
 }
 
@@ -119,6 +120,11 @@ class PlatformPairing {
     this.queuedExplicitSync = false;
     this.immediateSync = null;
     this.endpointHeartbeatRequestRevision = 0;
+    this.lastSentStableUpsertShape = new Map();
+    this.syncWakeDiagnostics = { schemaVersion: 1, startedAt: new Date().toISOString(), counts: {
+      availability: 0, otherDeviceUpsert: 0, otherOutbox: 0, incident: 0,
+      endpoint: 0, idleTimer: 0, retry: 0, followUp: 0, explicit: 0,
+    } };
     this.lastSentUpsertShape = new Map(); // aggregateId -> shape of the last device.upsert sent
     this.runtime = {
       kind: String(runtime?.kind || "dinodia_os"),
@@ -431,7 +437,7 @@ class PlatformPairing {
       this.queuedImmediateSync = true;
       return null;
     }
-    return this.syncNow();
+    return this.syncNow(["endpoint"]);
   }
 
   async getCloudflareReservation() {
@@ -663,6 +669,7 @@ class PlatformPairing {
   runtimeWithCloudflareStatus(runtime, identityGeneration = null) {
     const base = runtime && typeof runtime === "object" ? runtime : this.runtime;
     const capabilities = base.capabilities && typeof base.capabilities === "object" && !Array.isArray(base.capabilities) ? { ...base.capabilities } : {};
+    capabilities.syncWakeDiagnostics = this.syncWakeDiagnostics;
     const status = this.getCloudflareStatus?.();
     const states = new Set(["READY", "RECONNECTING", "RECONNECT_REQUIRED", "HELD", "UNCONFIGURED", "UNAVAILABLE"]);
     const originStates = new Set(["HEALTHY", "UNHEALTHY", "UNKNOWN"]);
@@ -701,20 +708,27 @@ class PlatformPairing {
     const ack = Number(outbox?.acknowledgedSequence || 0);
     // Routine telemetry alone does not wake an idle hub; it rides on the next
     // idle-cadence sync with its latest absolute totals.
-    const pending = (outbox?.events || []).some((event) => event.sequence > ack && !this.isRoutineEvent(event));
+    const pending = (outbox?.events || []).find((event) => event.sequence > ack && !this.isRoutineEvent(event));
     const incidents = this.store.listPendingIncidentEnvelopes?.().length || 0;
     const lastSuccessMs = Date.parse(this.lastSuccess || "");
     const idle = !pending && !incidents && !this.pendingEndpointHeartbeat && Number.isFinite(lastSuccessMs)
       && this.clock() - lastSuccessMs < IDLE_SYNC_INTERVAL_MS;
     if (idle) return Promise.resolve(null);
-    return this.syncNow();
+    const reasons = [];
+    if (pending?.type === "device.upsert") {
+      const stableShape = this.lastSentStableUpsertShape.get(String(pending.aggregateId));
+      reasons.push(stableShape === upsertShapeKey(pending, true) ? "availability" : "otherDeviceUpsert");
+    } else if (pending) reasons.push("otherOutbox");
+    if (incidents) reasons.push("incident");
+    if (this.pendingEndpointHeartbeat) reasons.push("endpoint");
+    return this.syncNow(reasons.length ? reasons : ["idleTimer"]);
   }
 
   queueImmediateSync() {
     if (this.stopped || this.immediateSync) return;
     this.immediateSync = setImmediate(() => {
       this.immediateSync = null;
-      this.syncNow().catch(() => {});
+      this.syncNow(["followUp"]).catch(() => {});
     });
   }
 
@@ -812,7 +826,7 @@ class PlatformPairing {
     }
   }
 
-  async syncNow() {
+  async syncNow(reasons = ["explicit"]) {
     if (this.stopped) return null;
     if (this.syncing) {
       // Explicit security/installer/registry wakeups arriving late in a cycle
@@ -822,6 +836,8 @@ class PlatformPairing {
     }
     if (this.nextRetryAt && Date.now() < this.nextRetryAt) return null;
     this.syncing = true;
+    const counts = this.syncWakeDiagnostics.counts;
+    for (const reason of reasons) counts[reason] = Math.min(counts[reason] + 1, 0xffffffff);
     let heartbeatIdentity = null;
     let heartbeatAuthorityConfirmed = false;
     let syncRequestEnvelopeHash = null;
@@ -1238,7 +1254,12 @@ class PlatformPairing {
           await this.store.acknowledgeTenantDeviceRemoval?.(removal.osDeviceId);
         }
         if (syncBatch) {
-          for (const event of syncBatch.events || []) if (event?.type === "device.upsert") this.lastSentUpsertShape?.set(String(event.aggregateId), upsertShapeKey(event));
+          for (const event of syncBatch.events || []) {
+            if (event?.type !== "device.upsert") continue;
+            const id = String(event.aggregateId);
+            this.lastSentUpsertShape.set(id, upsertShapeKey(event));
+            this.lastSentStableUpsertShape.set(id, upsertShapeKey(event, true));
+          }
           await this.store.acknowledgeSyncBatch({
             streamId: syncResult.streamId,
             acceptedThroughSequence: Number(syncResult.acceptedThroughSequence),
@@ -1325,7 +1346,7 @@ class PlatformPairing {
       if (!this.retryTimer) {
         this.retryTimer = setTimeout(() => {
           this.retryTimer = null;
-          this.syncNow().catch(() => {});
+          this.syncNow(["retry"]).catch(() => {});
         }, retryDelay);
         this.retryTimer.unref?.();
       }
