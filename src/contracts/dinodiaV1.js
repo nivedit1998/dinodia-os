@@ -22,7 +22,7 @@ function isUtcTimestamp(x) {
 }
 function hasOnlyKeys(value, allowed) { return Object.keys(value).every((key) => allowed.includes(key)); }
 const { effectiveAutomatable } = require('../capabilities/schema');
-const deviceKeys = ['id','homeId','managementClass','ownerMembershipId','lifecycle','technicalLabel','customerLabel','areaIds','controls','descriptorRevision'];
+const deviceKeys = ['id','homeId','managementClass','ownerMembershipId','lifecycle','technicalLabel','customerLabel','areaIds','controls','descriptorRevision','batteryPercent'];
 const controlKeys = ['schemaVersion','deviceId','surfaceId','controlId','label','group','sortOrder','valueType','interactionKind','semanticRole','readable','writable','automatable','observable','idempotency','confirmationPolicy','riskLevel','stepUpPolicy','constraints','expectedReportingIntervalSeconds','maxStateValiditySeconds','unsupportedReason','catalogRevision'];
 function validateEnvelope(value, homeId) {
   return isObject(value) && hasOnlyKeys(value, ['schemaVersion','homeId','streamId','sequence','generatedAt','revision','data']) && value.schemaVersion === VERSION && isId(value.homeId) && isId(value.streamId) && (!homeId || value.homeId === homeId) && Number.isInteger(value.sequence) && value.sequence >= 0 && Number.isInteger(value.revision) && value.revision >= 0 && isUtcTimestamp(value.generatedAt) && Object.hasOwn(value, 'data');
@@ -35,7 +35,8 @@ function validateArea(value, homeId) {
 }
 function validateDevice(value, { homeId, homeMembershipId, role, areaIds } = {}) {
   if (!isObject(value) || !hasOnlyKeys(value, deviceKeys) || !isId(value.id) || !isId(value.homeId) || (homeId && value.homeId !== homeId) || !['property_device', 'tenant_device'].includes(value.managementClass) || !['commissioning','installed','view_only','retired'].includes(value.lifecycle) || !isId(value.technicalLabel) || codePointLength(value.technicalLabel) > 80 || !(value.customerLabel == null || typeof value.customerLabel === 'string' && codePointLength(value.customerLabel) <= 40) || !Array.isArray(value.controls) || value.controls.length > 64 || !Array.isArray(value.areaIds) || value.areaIds.length === 0 || new Set(value.areaIds).size !== value.areaIds.length || !Number.isInteger(value.descriptorRevision) || value.descriptorRevision < 0) return false;
-  if (value.managementClass === 'tenant_device' && (role !== undefined && role !== 'TENANT' || value.ownerMembershipId !== homeMembershipId)) return false;
+  if (Object.hasOwn(value, 'batteryPercent') && !(typeof value.batteryPercent === 'number' && value.batteryPercent >= 0 && value.batteryPercent <= 100)) return false;
+  if (value.managementClass === 'tenant_device'  && (role !== undefined && role !== 'TENANT' || value.ownerMembershipId !== homeMembershipId)) return false;
   if (value.managementClass === 'property_device' && value.ownerMembershipId != null) return false;
   if (!value.areaIds.every(isId) || (Array.isArray(areaIds) && value.areaIds.some((areaId) => !areaIds.includes(areaId)))) return false;
   const ids = new Set();
@@ -258,6 +259,7 @@ function serializeDevice({ device, homeId, homeMembershipId, role, areaIds, surf
     // contract. Bound the projection rather than dropping the device DTO.
     customerLabel: truncateCodePoints(String(device.customerLabel || device.name || ''), 40) || null,
     areaIds: [areaId], controls, descriptorRevision,
+    ...(typeof device.batteryReading?.percent === 'number' ? { batteryPercent: device.batteryReading.percent } : {}),
   };
   return validateDevice(result, { homeId, homeMembershipId, role, areaIds }) ? result : null;
 }

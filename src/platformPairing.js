@@ -68,6 +68,7 @@ const IDLE_SYNC_INTERVAL_MS = 240000;
 // A device.upsert that differs from the last one sent only by its "last seen" time says nothing new about the device: it is routine.
 function upsertShapeKey(event, ignoreAvailability = false) {
   const { observedAt, ...rest } = event?.payload && typeof event.payload === "object" ? event.payload : {};
+  delete rest.batteryReading;
   if (ignoreAvailability) delete rest.available;
   return JSON.stringify(rest);
 }

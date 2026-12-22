@@ -151,6 +151,7 @@ function nativeSyncDeviceProjection(device, policy = null) {
     descriptorDigest: descriptorIsCanonical ? policyDigest
       : crypto.createHash("sha256").update(String(device?.presentation?.sourceFingerprint || ""), "utf8").digest("hex"),
     available: device?.available !== false,
+    ...(device?.batteryReading ? { batteryReading: device.batteryReading } : {}),
     observedAt: device?.lastSeenAt ? String(device.lastSeenAt) : null,
   };
 }
@@ -2185,9 +2186,10 @@ class Store {
       .filter(row => row.physicalDeviceId === id).map(row => logicalDevices.projectChild(this.state, row.id)).filter(Boolean)) {
       const prior = logicalDevices.projectChild(before, child.id);
       const policy = this.state.platform?.devicePolicies?.[child.id];
-      if (policy?.managementClass === 'PROPERTY_DEVICE' && (!prior
-        || prior.presentation?.sourceFingerprint !== child.presentation?.sourceFingerprint)) {
-        enqueueNativeDeviceSync(this.state, prior, child, { now: observationNow, critical: true });
+      const descriptorChanged = !prior || prior.presentation?.sourceFingerprint !== child.presentation?.sourceFingerprint;
+      const batteryChanged = prior?.batteryReading?.observedAt !== child.batteryReading?.observedAt;
+      if (policy?.managementClass === 'PROPERTY_DEVICE' && (descriptorChanged || batteryChanged)) {
+        enqueueNativeDeviceSync(this.state, prior, child, { now: observationNow, critical: descriptorChanged });
         syncEnqueued = true;
       }
       durableSyncMutation = recordDeviceSyncObservations(this.state, child, observationNow, {

@@ -172,7 +172,15 @@ class MatterBridge {
       const eventNodeEpoch = this.coverNodeEpochs.get(nodeKey);
       const target = previous && Object.values(previous.entities || {}).find((entity) => String(entity.binding?.endpointId || entity.endpointId || "") === parts.endpointId && String(entity.binding?.clusterId || "") === parts.clusterId && String(entity.binding?.attributeId || "") === parts.attributeId);
       let device;
-      if (target && parts.clusterId === '258' && parts.attributeId === '65529') {
+      if (previous && parts.clusterId === '47' && parts.attributeId === '12'
+        && Number.isInteger(value) && value >= 0 && value <= 200) {
+        // BatPercentRemaining encodes half-percent units. Only a live update
+        // supplies a reading; node inventories can contain cached attributes.
+        const observedAt = new Date().toISOString();
+        device = await this.store.updateDeviceState(deviceId, {}, {
+          available: true, lastSeenAt: observedAt, batteryReading: { percent: value / 2, observedAt },
+        });
+      } else if (target && parts.clusterId === '258' && parts.attributeId === '65529') {
         device = await this.store.updateMatterCoverCommandList(deviceId, parts.endpointId, value);
         if (device && this.connected && eventProofEpoch === this.coverProofEpoch && eventNodeEpoch === this.coverNodeEpochs.get(nodeKey) && Array.isArray(value)
           && value.length <= 128 && value.every(id => Number.isSafeInteger(id) && id >= 0 && id <= 0xffffffff)) {

@@ -591,12 +591,18 @@ class MqttBridge {
       for (const [property, observedAt] of Object.entries(sourceObservedAtByStateKey)) {
         await this.notifyObservationPolicy("onValueObserved", id, property, observedEndpointByStateKey[property], observedAt, reportedState[property]);
       }
+      const percent = value?.battery;
+      const batteryReading = sourceObservedAt && observationContract.ok
+        && typeof percent === "number" && Number.isFinite(percent) && percent >= 0 && percent <= 100
+        && Date.parse(sourceObservedAt) > Date.parse(existing?.batteryReading?.observedAt ?? "1970-01-01T00:00:00Z")
+        ? { percent, observedAt: sourceObservedAt } : null;
       device = await this.store.updateDeviceState(id, reportedState, {
         protocol: "zigbee", available: true, name: existing?.name || id,
         reportedStateKeys: Object.keys(reportedState),
         nowMs: receivedMs,
         deferPersist: true,
         ...(lastSeenAt ? { lastSeenAt } : {}),
+        ...(batteryReading ? { batteryReading } : {}),
         sourceObservedAtByStateKey, sourceReceivedAtByStateKey,
         sourceLifetimeSecondsByStateKey: Object.fromEntries(Object.keys(sourceObservedAtByStateKey).map(property => [property,
           this.observationPolicy?.lifetimeFor?.(id, property, observedEndpointByStateKey[property]) ?? null])),
