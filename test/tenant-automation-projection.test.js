@@ -63,6 +63,16 @@ function fixture() {
   return { ...ids, store, principal };
 }
 
+test("legacy signed configuration rejects a new category until the Hub explicitly supports it", () => {
+  const { configuration } = signedConfiguration();
+  configuration.devicePolicies[0].analyticsCategory = "SOCKET";
+  delete configuration.checksum;
+  configuration.checksum = crypto.createHash("sha256").update(canonical(configuration)).digest("hex");
+  assert.equal(validateCloudConfiguration(configuration, {
+    cloudRevision: 7, policyRevision: 4, cloudConfigurationChecksum: configuration.checksum,
+  }), false, "a valid checksum must not bypass legacy category compatibility");
+});
+
 test("local automation projection uses applied signed config and returns only selected tenant automations", () => {
   const value = fixture();
   const projection = value.configuration.tenantAutomationProjection;
